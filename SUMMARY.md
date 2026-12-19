@@ -22,6 +22,8 @@
   * [Inference Engineering](ai-engineering/inference.md)
   * [Hands-on: Local LLM Lab](ai-engineering/hands-on-local.md)
   * [LLM Evaluation](ai-engineering/evaluation.md)
+  * [Fine-tuning](ai-engineering/fine-tuning.md)
+  * [Harness Engineering](ai-engineering/harness-engineering.md)
 * [Cloud Native](cloud-native/README.md)
   * [Docker](cloud-native/docker.md)
   * [Kubernetes](cloud-native/kubernetes.md)
