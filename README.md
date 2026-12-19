@@ -53,6 +53,8 @@ Distributed under the MIT License. See [LICENSE](LICENSE.md) for more informatio
 
 ## Authors
 
+![Kaiwalya Koparkar](https://avatars.githubusercontent.com/u/53310847?s=200&v=4)
+
 * **Kaiwalya Koparkar** - _Software Engineer/ DevRel/ Open Source Advocate_ - [Kaiwalya Koparkar](https://github.com/kaiwalyakoparkar/) - _Notes_
 
 ## Acknowledgements
