@@ -1,0 +1,22 @@
+// SGLang RadixAttention: a radix tree of cached prefixes.
+const els = [{ type: 'title', text: 'SGLang RadixAttention: a tree of reusable prefixes' }];
+const n = (x, y, w, t, c) => els.push({ type: 'box', x, y, w, h: 80, color: c, text: t, size: 24 });
+n(760, 150, 400, 'system prompt + tools (7.5k tok)', 'yellow');
+n(260, 320, 380, 'user A: turn 1', 'blue');
+n(770, 320, 380, 'user B: turn 1', 'green');
+n(1280, 320, 380, 'few-shot set C', 'purple');
+n(60, 490, 300, 'A: turn 2', 'blue');
+n(400, 490, 300, 'A: fork (retry)', 'teal');
+n(770, 490, 380, 'B: turn 2', 'green');
+els.push({ type: 'arrow', x1: 900, y1: 230, x2: 450, y2: 315, color: 'yellow' });
+els.push({ type: 'arrow', x1: 960, y1: 230, x2: 960, y2: 315, color: 'yellow' });
+els.push({ type: 'arrow', x1: 1020, y1: 230, x2: 1470, y2: 315, color: 'yellow' });
+els.push({ type: 'arrow', x1: 400, y1: 400, x2: 210, y2: 485, color: 'blue' });
+els.push({ type: 'arrow', x1: 500, y1: 400, x2: 550, y2: 485, color: 'blue' });
+els.push({ type: 'arrow', x1: 960, y1: 400, x2: 960, y2: 485, color: 'green' });
+els.push({ type: 'box', x: 1280, y: 490, w: 380, h: 80, color: 'grey', text: 'evicted (LRU leaf)', size: 24 });
+els.push({ type: 'arrow', x1: 1470, y1: 400, x2: 1470, y2: 485, color: 'grey', dashed: true });
+els.push({ type: 'text', x: 60, y: 640, text: 'Each node = KV cache of a token span. A new request walks the tree, reuses the longest match, prefills only the rest.', color: 'white', size: 25 });
+els.push({ type: 'text', x: 60, y: 685, text: 'Evict least-recently-used leaves first. Schedule requests with long cached prefixes first (cache-aware scheduling).', color: 'white', size: 25 });
+els.push({ type: 'text', x: 60, y: 740, text: 'Plus: compressed FSM for fast JSON/regex decoding, a frontend language for LLM programs.  Headline: up to 6.4x throughput.', color: 'yellow', size: 26 });
+export default { height: 790, elements: els };
