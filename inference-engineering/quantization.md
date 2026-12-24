@@ -1,37 +1,77 @@
-# Quantization
+# Lesson 8: Quantization
 
-> **Back to:** [Inference Engineering (intro)](../ai-engineering/inference.md#quantization) gave the one-paragraph version: fewer bits per weight, smaller and faster, a little rounding error. [Model Weights](../ai-engineering/model-weights.md) showed that memory = parameters × bytes. [GPU Basics & the Roofline](gpu-basics.md) showed why decode waits on memory bandwidth. [KV Cache Math](kv-cache.md) gave the bytes per token formula. [Lab: Your First Benchmark](first-benchmark.md) gave you TTFT, TPOT and throughput numbers for BF16. This page makes those numbers move.
+**Part 3: Making it faster** · about 8 hours · [previous lesson](agent-workloads.md) · [next lesson](speculative-decoding.md)
 
-**Week 5** · about 8 hours (4 days of 1 h learn + 1 h build) · after this page you can:
+> **You already know:** [Inference Engineering (intro)](../ai-engineering/inference.md#quantization) gave the one-paragraph version: fewer bits per weight, smaller and faster, a little rounding error. [Model Weights](../ai-engineering/model-weights.md) showed that memory = parameters × bytes. [Lesson 3: GPU Basics & the Roofline](gpu-basics.md) showed why decode waits on memory bandwidth. [Lesson 2: KV Cache Math](kv-cache.md) gave the bytes per token formula. [Lesson 4: Lab: Your First Benchmark](first-benchmark.md) gave you TTFT, TPOT and throughput numbers for BF16. This lesson makes those numbers move.
+
+---
+
+## The story
+
+An email from the CTO arrives on a Monday: the GPU budget is cut. Kettle Help, the support chatbot, runs Qwen2.5-7B-Instruct on one H100 80 GB (about $2-3/hour). From now on it must run on one RTX 4090 or L4 with 24 GB (about $0.35-0.80/hour).
+
+You do the memory sum from Lesson 2. The BF16 weights are 15.2 GB. After the weights and about 1.5 GB of overhead, only about 4.9 GB is left for the guests' notebooks (the KV cache). That is about 85,000 tokens: about 21 conversations of 4,000 tokens at once. Remember the dinner rush from Lesson 1? It does not fit.
+
+In the team chat, one engineer writes: "Just use 4-bit. It is 4× smaller." Another engineer answers: "4-bit breaks quality. Customers will notice." Both sound sure. Neither has a number.
+
+You decide to measure instead of argue. By the end of this lesson you will have one table, the **quantization matrix**, that shows memory, speed and quality for every format on the same card. That table settles the debate.
+
+![The budget cut: same model, a smaller GPU](../assets/boards/inference/inf-quantization-story.png)
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Quantization | Storing each number with fewer bits, so the model is smaller and faster to read | Vacuum-packing the ingredients so more fit on the shelf |
+| Bit / number format | The rule that turns a group of 0s and 1s into a value | The marks on a ruler: more bits, more marks |
+| BF16, FP16, FP8, FP4 | Floating-point formats with 16, 8 or 4 bits; fewer bits give fewer possible values | Rulers with fewer and fewer marks |
+| INT8, INT4 | Whole-number formats with evenly spaced steps; a separate scale says what one step is worth | A ruler with even marks and a label "1 mark = 0.057" |
+| Scale | The size of one step; it turns a stored small integer back into a real value | The label on the ruler |
+| Outlier | One value much larger than its neighbours | One giant pumpkin in a box of peas |
+| Group size | How many weights share one scale (for example 128) | How many items share one ruler |
+| Activation | A value that flows between layers while the model runs | The half-cooked food passed from one cook to the next |
+| Weight-only (W4A16) | Only the weights are small; the math still runs in 16-bit | Packed ingredients that the chef unpacks before cooking |
+| W8A8 | Weights and activations are both 8-bit, so the math runs on 8-bit hardware | The chef also cooks with smaller pans, so cooking is faster too |
+| Calibration set | A small sample of real text, used to see which weights matter most | A few test dishes cooked before the packing |
+| GPTQ, AWQ | Two smart ways to round weights to 4 bits with little damage | Careful packers who protect the delicate ingredients |
+| GGUF, k-quants | The one-file model format of llama.cpp and Ollama, and its family of 2-8-bit types | A ready-packed meal kit for home kitchens |
+| FP8 KV cache | Storing each guest's notebook in 8 bits instead of 16 | Writing notes in smaller handwriting, so the notebook is half as thick |
+| Perplexity | How surprised the model is by real text; lower is better | How often the taster says "I did not expect that" |
+| Standard error | How much a score can move by chance alone | The wobble of a kitchen scale |
+
+---
+
+## What you will be able to do
 
 * Read a model name like `Qwen2.5-7B-Instruct-AWQ`, `FP8-dynamic` or `Q4_K_M` and say the bits, the memory and the speed effect before you run it.
 * Predict if a quantization method speeds up decode, prefill, both, or neither, and explain why with the roofline.
 * Serve the same model as BF16, FP8, AWQ INT4, GPTQ INT4 and GGUF, and measure each one the same way.
 * Prove the quality cost with perplexity, a task eval and your own holdout eval, with error bars.
-* Ship the deliverable: a quantization matrix with a quality-vs-speed chart and no handwaving.
+* Build the Part 3 project: a quantization matrix with a quality-vs-speed chart and no handwaving.
 
 ---
 
-## Why this page matters: real examples first
+## Why this lesson matters
 
-Quantization is the most common optimization in production inference. You use quantized models every day, often without knowing it.
+Quantization is the most common optimization in production inference. You use quantized models every day, often without knowing it. Each section below shows where a real product uses the idea.
 
-* **Your own local0 router.** The Qwen3 model that Ollama runs for local0 is a GGUF file. Most Ollama default tags are `Q4_K_M`, about 4.9 bits per weight. That is why an 8B model fits in a few GB of your Mac's memory.
-* **Llama 3.1 405B.** At BF16 the weights are about 810 GB. One server with 8 × H100 80 GB has 640 GB. Meta published an FP8 version (about 405 GB) so that the model fits on one 8-GPU server.
-* **DeepSeek-V3.** DeepSeek trained the model in FP8 and published FP8 weights. The scale for each 128 × 128 block of weights is stored next to the block.
-* **gpt-oss-120b.** OpenAI ships the MoE weights in MXFP4 (4-bit). The 120B model fits on one 80 GB GPU.
-* **Character.ai.** Their June 2024 inference post describes INT8 weights, activations and KV cache. Separately, MQA, local attention layers and cross-layer KV sharing cut their KV cache by more than 20×.
-* **API providers.** OpenRouter shows the quantization (for example `fp8` or `bf16`) for each provider of an open model. Moonshot released a "vendor verifier" for Kimi K2 because some providers gave lower tool-call accuracy. Quantization was one suspected cause. The same model name does not guarantee the same quality.
-
-Kitchen version: quantization is **vacuum-packing the ingredients**. The pantry (HBM) holds more, and each walk to the pantry carries more food. The cost is that some ingredients lose a little flavour. Your job on this page is to measure **how much flavour**, not to guess.
+Kitchen version: quantization is **vacuum-packing the ingredients**. The pantry (HBM, the GPU's main memory) holds more, and each walk to the pantry carries more food. The cost is that some ingredients lose a little flavour. Your job in this lesson is to measure **how much flavour**, not to guess.
 
 ---
 
-## Part 1: Number formats
+## 1. Number formats: how many bits per value
 
-A **number format** is the rule that turns a group of bits into a value. Every weight, activation and KV cache entry is stored in some format. Fewer bits mean less memory and less data to move, but fewer possible values.
+### Picture it
+
+A number format is a ruler. A ruler with many marks measures finely. A ruler with few marks is light and small, but every length must snap to the nearest mark. BF16 is a fine ruler. INT4 is a ruler with only 16 marks.
 
 ![Number formats](../assets/boards/inference/inf-quantization-formats.png)
+
+### How it works
+
+A **number format** is the rule that turns a group of bits into a value. Every weight, activation and KV cache entry is stored in some format. Fewer bits mean less memory and less data to move, but fewer possible values.
 
 A floating-point number has three parts:
 
@@ -39,7 +79,7 @@ A floating-point number has three parts:
 * **Exponent**: sets the **range**, that is, how large or how small the value can be.
 * **Mantissa**: sets the **precision**, that is, how many fine steps there are between two powers of 2.
 
-An integer format has no exponent. It has evenly spaced steps, and a separate **scale** (Part 2) maps the steps to real values.
+An integer format has no exponent. It has evenly spaced steps, and a separate **scale** (section 2) maps the steps to real values.
 
 | Format | Bits | Layout | Largest value | Typical use | GPU support (tensor cores) |
 |---|---|---|---|---|---|
@@ -52,15 +92,17 @@ An integer format has no exponent. It has evenly spaced steps, and a separate **
 | INT4 | 4 | integer | 7 (−8 to 7), or 0 to 15 with a zero-point | weight-only (GPTQ, AWQ) | unpacked to FP16 by the kernel |
 | FP4 E2M1 | 4 | 1 + 2 + 1 | 6 | MXFP4, NVFP4 on Blackwell | Blackwell (B200, RTX 5090) |
 
+"Tensor cores" in the last column are the GPU's fast matrix-math units. A format is only fast when the tensor cores can do math in it directly.
+
 Three facts in this table explain most production choices:
 
 1. **BF16 has the same range as FP32.** Training spikes do not overflow, so BF16 replaced FP16 as the default.
-2. **FP8 needs Ada, Hopper or Blackwell for real FP8 math.** On an A100 (Ampere), vLLM can still load FP8 weights. It runs them as weight-only (W8A16, see Part 3) with Marlin kernels. You save memory, but you do not get the FP8 compute speed.
+2. **FP8 needs Ada, Hopper or Blackwell (NVIDIA GPU generations: L4/RTX 4090, H100, B200) for real FP8 math.** On an A100 (Ampere, the older generation), vLLM can still load FP8 weights. It runs them as weight-only (W8A16, see section 3) with Marlin kernels (fast INT4/FP8-weight matmul kernels that vLLM uses). You save memory, but you do not get the FP8 compute speed.
 3. **FP4 E2M1 has only 8 magnitudes:** 0, 0.5, 1, 1.5, 2, 3, 4, 6. It works only because a scale is attached to every small block of values.
 
 ### MXFP4 and NVFP4: block-scaled 4-bit on Blackwell
 
-Blackwell tensor cores can multiply 4-bit floats directly. A B200 gives about 9 PFLOPS dense FP4, about 2× its FP8 rate (check the current spec sheet). Two block formats exist:
+Blackwell (NVIDIA's newest GPU family) tensor cores can multiply 4-bit floats directly. A B200 gives about 9 PFLOPS dense FP4, about 2× its FP8 rate (check the current spec sheet). Two block formats exist:
 
 | | MXFP4 (OCP Microscaling standard) | NVFP4 (NVIDIA) |
 |---|---|---|
@@ -73,9 +115,14 @@ Blackwell tensor cores can multiply 4-bit floats directly. A B200 gives about 9 
 
 NVFP4 uses smaller blocks and a finer scale, so it usually loses less quality. MXFP4 is an open standard that AMD and others also support.
 
+### In real products
+
+* **gpt-oss-120b.** OpenAI ships the MoE weights in MXFP4 (4-bit). The 120B model fits on one 80 GB GPU.
+* **NVIDIA's FP4 checkpoints** for DeepSeek-R1 and Llama use NVFP4 (see the table above).
+
 > 🙋 **Question:** *"4-bit means only 16 possible values. How can a model with billions of different weights work with 16 values?"*
 >
-> Each group of weights gets its own scale. Group A (weights near ±0.01) uses 16 steps spread over ±0.01. Group B (weights near ±0.3) uses 16 steps spread over ±0.3. So the whole model has millions of different step sizes. Also, a neural network is robust to small noise. Each output is a sum over thousands of weight × input products, and independent rounding errors partly cancel. The dangerous errors are the large ones on the few weights that matter most. GPTQ and AWQ (Part 4) exist to protect those few.
+> Each group of weights gets its own scale. Group A (weights near ±0.01) uses 16 steps spread over ±0.01. Group B (weights near ±0.3) uses 16 steps spread over ±0.3. So the whole model has millions of different step sizes. Also, a neural network is robust to small noise. Each output is a sum over thousands of weight × input products, and independent rounding errors partly cancel. The dangerous errors are the large ones on the few weights that matter most. GPTQ and AWQ (section 4) exist to protect those few.
 
 > 🙋 **Question:** *"Why is BF16 the default and not FP16? They are both 16 bits."*
 >
@@ -83,7 +130,15 @@ NVFP4 uses smaller blocks and a finer scale, so it usually loses less quality. M
 
 ---
 
-## Part 2: Scales, zero-points and granularity
+## 2. Scales, zero-points and groups
+
+### Picture it
+
+You pack a box of peas with a ruler that has 16 marks. You set the marks so that the largest item just fits on the top mark. If the box holds only peas, the marks are close together and every pea gets a good measurement. Now put one giant pumpkin in the box. The marks must now stretch to the pumpkin. They are so far apart that every pea snaps to the 0 mark. One outlier destroyed the measurement of all its neighbours.
+
+![Rounding to INT4: one big value ruins the ruler](../assets/boards/inference/inf-quantization-rounding.png)
+
+### How it works
 
 Quantization stores each weight as a small integer `q` and keeps a **scale** (the size of one step) and sometimes a **zero-point** (the integer that means 0.0).
 
@@ -92,7 +147,7 @@ store:   q = round(w / scale) + zero
 use:     w ≈ scale × (q − zero)
 ```
 
-### Worked example: four weights to INT4
+### The numbers: four weights to INT4
 
 Take four weights: `[0.12, −0.40, 0.05, 0.31]`. Use symmetric INT4 (steps −8 to 7, no zero-point, so `zero = 0`).
 
@@ -113,6 +168,8 @@ The two small weights became **zero**. One outlier destroyed the information in 
 
 ### Granularity: how many weights share one scale
 
+Granularity means "how many weights share one ruler". One ruler for the whole matrix is cheap but coarse. One ruler per small group costs a little memory but measures much better.
+
 ![Scale granularity](../assets/boards/inference/inf-quantization-scales.png)
 
 | Granularity | One scale per | Extra memory | Quality | Used by |
@@ -123,7 +180,7 @@ The two small weights became **zero**. One outlier destroyed the information in 
 | Group-wise (g = 128) | 128 consecutive weights in a row | +16 bits / 128 = +0.125 bits per weight | needed for 4-bit | GPTQ, AWQ |
 | Block (16 or 32) | 16 or 32 values | +0.25 to +0.5 bits per value | needed for FP4 | MXFP4, NVFP4, GGUF k-quants |
 
-So "4-bit with group size 128" really costs about **4.16 bits per weight** (4 bits + a 16-bit scale per 128 + a 4-bit zero-point per 128 if asymmetric). Real model files are bigger again, because the embedding table and the output layer (LM head) usually stay in 16-bit.
+So "4-bit with group size 128" really costs about **4.16 bits per weight** (4 bits + a 16-bit scale per 128 + a 4-bit zero-point per 128 if asymmetric). Real model files are bigger again, because the embedding table (the word-to-vector lookup table) and the output layer (LM head) usually stay in 16-bit.
 
 **Worked example: why the AWQ file for Qwen2.5-7B is 5.6 GB, not 3.8 GB.**
 
@@ -133,6 +190,10 @@ So "4-bit with group size 128" really costs about **4.16 bits per weight** (4 bi
 * Layers at INT4 with g = 128: 6.53 B × 4.16 bits / 8 = 3.40 GB.
 * Embedding + LM head at FP16: 1.09 B × 2 bytes = 2.18 GB.
 * Total ≈ 5.58 GB. The Hugging Face repo `Qwen/Qwen2.5-7B-Instruct-AWQ` is 5.58 GB. The arithmetic matches.
+
+### In real products
+
+* **DeepSeek-V3.** DeepSeek trained the model in FP8 and published FP8 weights. The scale for each 128 × 128 block of weights is stored next to the block. That is block granularity at datacenter scale.
 
 ### 🧪 Try it yourself: watch an outlier destroy a tensor
 
@@ -191,7 +252,15 @@ INT4 group-wise g=128        rel. error  11.78%   weights rounded to 0:  16.0%
 
 ---
 
-## Part 3: Weight-only vs weight + activation quantization
+## 3. Weight-only vs weight + activation quantization
+
+### Picture it
+
+Think back to the kitchen in Lesson 3. In decode the chef waits for the walk to the pantry. In prefill the chef is the bottleneck. Packing only the ingredients (weights) makes each walk shorter, so decode gets faster. It does nothing for a chef who is already busy cooking, so prefill does not get faster. To speed up the cooking itself, the chef must also cook with smaller pans: the math must run in 8 bits (W8A8).
+
+![W4A16: decode vs prefill](../assets/boards/inference/inf-quantization-decode-prefill.png)
+
+### How it works
 
 The name of a scheme says what is quantized. **W** is the weight bits and **A** is the activation bits. An **activation** is a value that flows between layers during a forward pass (for example, the hidden vector of each token).
 
@@ -203,8 +272,6 @@ The name of a scheme says what is quantized. **W** is the weight bits and **A** 
 | W8A8 FP8 | FP8 | FP8 | FP8 tensor cores | memory, decode **and** prefill | `RedHatAI/Qwen2.5-7B-Instruct-FP8-dynamic` on H100 / L4 / 4090 |
 | W8A8 INT8 | INT8 | INT8 | INT8 tensor cores | same, on Ampere | SmoothQuant |
 | W4A4 FP4 | FP4 | FP4 | FP4 tensor cores | everything, on Blackwell | NVFP4 checkpoints |
-
-![W4A16: decode vs prefill](../assets/boards/inference/inf-quantization-decode-prefill.png)
 
 ### Why weight-only INT4 speeds up decode
 
@@ -225,9 +292,9 @@ Real engines reach roughly 60-85% of the ceiling. So expect INT4 decode to be ab
 
 ### Why weight-only INT4 does not speed up prefill
 
-In prefill, the GPU multiplies each weight by **thousands of tokens**. The chef is the bottleneck, not the pantry. A W4A16 kernel reads the INT4 weight, unpacks it to FP16, and then does the FP16 matmul. The FLOPs are the same as BF16, plus the unpack work. So TTFT stays about the same, and at large batches it can be **worse** than BF16.
+In prefill, the GPU multiplies each weight by **thousands of tokens**. The chef is the bottleneck, not the pantry. A W4A16 kernel (the GPU function that does the matmul) reads the INT4 weight, unpacks it to FP16, and then does the FP16 matmul. The FLOPs are the same as BF16, plus the unpack work. So TTFT stays about the same, and at large batches it can be **worse** than BF16.
 
-You can predict where the switch happens with the roofline from [GPU Basics](gpu-basics.md). **Arithmetic intensity** is FLOPs per byte read from memory.
+You can predict where the switch happens with the roofline from [Lesson 3: GPU Basics](gpu-basics.md). **Arithmetic intensity** is FLOPs per byte read from memory: how much cooking the chef does per item carried from the pantry.
 
 * In decode at batch B, each BF16 weight (2 bytes) is used for 2 × B FLOPs. Intensity ≈ **B FLOP/byte**.
 * With INT4 weights (0.5 bytes), the same FLOPs need 4× fewer bytes. Intensity ≈ **4B FLOP/byte**.
@@ -240,13 +307,21 @@ Above batch ≈ 74 on an H100, INT4 has no bandwidth advantage left, and the unp
 
 With FP8 weights **and** FP8 activations, the matmul itself runs on FP8 tensor cores. An H100 does about 1,979 dense FP8 TFLOPS vs 989 dense BF16 TFLOPS. Prefill gets up to 2× more compute, and decode reads half the bytes. This is why FP8 is the default serving format for large models on H100 and B200 fleets. vLLM's docs state up to 2× less memory and up to 1.6× more throughput for FP8 W8A8.
 
+### In real products
+
+* **Llama 3.1 405B.** At BF16 the weights are about 810 GB. One server with 8 × H100 80 GB has 640 GB. Meta published an FP8 version (about 405 GB) so that the model fits on one 8-GPU server.
+
 > 🙋 **Question:** *"My INT4 model is 4× smaller than BF16. Why is tokens/s at concurrency 64 almost the same as BF16?"*
 >
 > By the pure roofline, INT4 should still win at concurrency 64 on an H100 (the INT4 crossover is about batch 74). Three real effects remove most of the gain. (1) The Marlin INT4 kernel is near-ideal only up to batch 16-32 (its README says so), and above that the unpack work and the kernel's efficiency eat the gain. (2) The KV cache reads do not shrink with INT4 weights. At 64 requests × ~1,150 tokens × 56 KiB for Qwen2.5-7B, that is about 4 GB per step, about as many bytes as the INT4 weights. (3) On a 4090 the ridge is lower (~164 FLOP/byte, so the INT4 crossover is at about batch 41). The real gain at high concurrency comes indirectly: INT4 weights leave **more memory for the KV cache**, so the server can hold more requests at once. Measure both effects separately: TPOT at concurrency 1, and throughput at concurrency 16 and 64.
 
 ---
 
-## Part 4: The methods
+## 4. The methods
+
+### Picture it
+
+All methods pack the same ingredients into the same small boxes. They differ in how careful the packer is. A fast packer rounds everything the same way (RTN). A careful packer fixes each mistake on the next item (GPTQ). Another careful packer finds the few delicate items first and protects them (AWQ).
 
 All methods solve the same problem: round the weights (and sometimes activations) with as little damage as possible. They differ in how smart the rounding is.
 
@@ -265,13 +340,13 @@ The idea in plain words:
 3. Adjust the weights that are **not yet quantized** to cancel that error. The adjustment uses second-order information (the inverse Hessian, which tells how each weight affects the output).
 4. Go to the next column and repeat.
 
-Kitchen version: a chef rounds a recipe to whole spoons. When he rounds the salt down, he adds a little more of the soy sauce that is still to come, so the dish tastes the same.
+Kitchen version: a cook rounds a recipe to whole spoons. When the salt is rounded down, the cook adds a little more of the soy sauce that is still to come, so the dish tastes the same.
 
 Facts: GPTQ quantized a 175B model in about 4 GPU hours. Settings you see on model cards: `bits=4`, `group_size=128`, `desc_act=True` ("act-order": quantize the columns with the largest activations first, a little better quality, sometimes slower kernels). Tools: `GPTQModel`, `llm-compressor`. Official example: `Qwen/Qwen2.5-7B-Instruct-GPTQ-Int4`.
 
 ### AWQ: protect the 1% that matters
 
-**AWQ** (Activation-aware Weight Quantization, Lin et al., MLSys 2024 best paper) starts from one observation. About 1% of the weight channels are **salient**: they multiply the largest activations, so their errors hurt the output most.
+**AWQ** (Activation-aware Weight Quantization, Lin et al., MLSys 2024 best paper) starts from one observation. About 1% of the weight channels are **salient** (important): they multiply the largest activations, so their errors hurt the output most.
 
 1. Run the calibration set and record the average activation size per input channel.
 2. Multiply the salient weight channels by a scale `s > 1` before quantization, and divide the matching activations by `s`. The math result is the same.
@@ -330,6 +405,8 @@ Real file sizes for `Qwen/Qwen2.5-7B-Instruct-GGUF` (7.62 B parameters):
 
 GGUF kernels are tuned for CPUs, Apple silicon (Metal) and single-user use. On a datacenter GPU at high concurrency, vLLM or SGLang with AWQ, GPTQ or FP8 is usually much faster. vLLM can load some GGUF files, but its docs mark GGUF support as experimental. For the matrix, run GGUF rows in llama.cpp and say so in the table.
 
+**In real products: your own local0 router.** The Qwen3 model that Ollama runs for local0 is a GGUF file. Most Ollama default tags are `Q4_K_M`, about 4.9 bits per weight. That is why an 8B model fits in a few GB of your Mac's memory.
+
 ### bitsandbytes: LLM.int8() and NF4
 
 **bitsandbytes** is a library that quantizes a model **at load time** in Hugging Face Transformers. No calibration and no pre-quantized checkpoint are needed.
@@ -354,11 +431,21 @@ Use bitsandbytes for experiments and fine-tuning on one GPU. For serving, prefer
 
 ---
 
-## Part 5: KV cache quantization (FP8 KV)
+## 5. KV cache quantization (FP8 KV)
+
+### Picture it
+
+Each guest has a notebook (their KV cache). The notebook grows with every word of the conversation. Writing in smaller handwriting (8 bits instead of 16) makes each notebook half as thick. The shelf now holds twice as many notebooks, so twice as many guests can be served at once.
+
+![Smaller weights = more guests fit](../assets/boards/inference/inf-quantization-kv-fit.png)
+
+### How it works
 
 Quantizing weights shrinks the fixed cost. The **KV cache** (each user's notebook) grows with every token of every active request, so at long context and high concurrency it can be larger than the weights. vLLM can store it in FP8 with `--kv-cache-dtype fp8` (also `fp8_e4m3` or `fp8_e5m2`).
 
-Bytes per token, from the formula in [KV Cache Math](kv-cache.md) (`2 × layers × kv_heads × head_dim × bytes`):
+### The numbers
+
+Bytes per token, from the formula in [Lesson 2: KV Cache Math](kv-cache.md) (`2 × layers × kv_heads × head_dim × bytes`):
 
 | Model | Config | BF16 KV per token | FP8 KV per token |
 |---|---|---|---|
@@ -378,10 +465,14 @@ At 4,000 tokens per request, BF16 + BF16 KV holds about 21 requests at once. AWQ
 
 What FP8 KV costs and needs:
 
-* **Quality:** usually small, but it can show on long-context retrieval and on reasoning. Measure it (Part 6) on your longest prompts.
+* **Quality:** usually small, but it can show on long-context retrieval and on reasoning. Measure it (section 6) on your longest prompts.
 * **Scales:** K and V need scales. They come from the checkpoint (calibrated) or default to 1.0. The default works for many models because K and V values are small, but calibrated scales are safer.
-* **Attention backend support:** FP8 KV needs a backend that can read it. In current vLLM docs, FlashInfer, Triton and FlashAttention 3/4 support FP8 KV, but FlashAttention 2 does not. See [Kernels](kernels.md).
+* **Attention backend support:** FP8 KV needs a backend (the attention kernel that vLLM picks) that can read it. In current vLLM docs, FlashInfer, Triton and FlashAttention 3/4 support FP8 KV, but FlashAttention 2 does not. See [Lesson 10: Kernels](kernels.md).
 * **Speed:** decode attention reads half the KV bytes, which helps at long context. At short context the gain is small.
+
+### In real products
+
+* **Character.ai.** Their June 2024 inference post describes INT8 weights, activations and KV cache. Separately, MQA, local attention layers and cross-layer KV sharing cut their KV cache by more than 20×.
 
 > 🙋 **Question:** *"Is FP8 KV cache the same thing as an FP8 model? Can I use one without the other?"*
 >
@@ -389,9 +480,19 @@ What FP8 KV costs and needs:
 
 ---
 
-## Part 6: Measuring quality without handwaving
+## 6. Measuring quality without handwaving
+
+### Picture it
+
+Before a restaurant changes its supplier, it does a taste test. A quick sniff is cheap but tells you little. A blind taste test by many people tells you more. A test with your own regular customers, on your own menu, tells you the most. Quality evidence has the same three layers.
+
+![Three layers of evidence](../assets/boards/inference/inf-quantization-evidence.png)
 
 "It looks fine in a few chats" is not evidence. Use three layers of evidence, from cheap and general to expensive and specific.
+
+### In real products
+
+* **API providers.** OpenRouter shows the quantization (for example `fp8` or `bf16`) for each provider of an open model. Moonshot released a "vendor verifier" for Kimi K2 because some providers gave lower tool-call accuracy. Quantization was one suspected cause. The same model name does not guarantee the same quality.
 
 ### 6.1 Perplexity: how surprised is the model?
 
@@ -492,7 +593,7 @@ lm_eval --model local-completions \
 
 Use option B for the GGUF rows (start `llama-server`, then point lm-eval at its `/v1/completions`). Loglikelihood tasks (MMLU, wikitext) need prompt logprobs, which a completions endpoint must support. If a server does not support them, run only generation tasks (GSM8K) there.
 
-**Error bars: the number that stops most handwaving.** A score on n questions has a standard error of about `sqrt(p × (1 − p) / n)`.
+**Error bars: the number that stops most handwaving.** A kitchen scale wobbles a little each time you weigh the same bag. A score wobbles too. A score on n questions has a standard error of about `sqrt(p × (1 − p) / n)`.
 
 | Eval | n | Score p | Standard error | 95% range (±2 SE) |
 |---|---|---|---|---|
@@ -504,7 +605,7 @@ So "AWQ dropped GSM8K from 82.1 to 81.4" is **noise**. Write "no measurable chan
 
 ### 6.3 Your own eval set: a rinne-style harness
 
-Public benchmarks measure public skills. Your product needs your skills. For local0, three behaviours are important. It must answer from the retrieved chunks. It must return valid JSON for the router. It must say "I don't know" instead of inventing, so that the gateway can reroute with HTTP 424. A quantized model can keep its GSM8K score and still break JSON more often.
+Public benchmarks measure public skills. Your product needs your skills. For local0, three behaviours are important. It must answer from the retrieved chunks. It must return valid JSON for the router. It must say "I don't know" instead of inventing, so that the gateway can reroute with HTTP 424. A quantized model can keep its GSM8K score and still break JSON more often. Kettle Help has the same kind of needs: a support answer that invents a refund policy is worse than a slow answer.
 
 Build it the same way rinne scores Claude Code workflows:
 
@@ -587,9 +688,9 @@ Expected output: one `PASS`/`FAIL` line per case, then a JSON line like `{"tag":
 
 ---
 
-## Part 7: Measuring speed and memory
+## 7. Measuring speed and memory
 
-Measure every row with the same GPU, the same engine where possible, the same prompts and the same concurrency. Change one thing per row.
+Measure every row with the same GPU, the same engine where possible, the same prompts and the same concurrency. Change one thing per row. A fair taste test changes one ingredient at a time.
 
 **Memory.** vLLM prints three startup lines. Copy them into your notes for each row (the wording varies a little between versions):
 
@@ -682,7 +783,9 @@ Expected output: a JSON summary such as `"ttft_ms_p50": 1450.5, "tpot_ms_p50": 1
 
 ---
 
-## Part 8: The deliverable lab: build the quantization matrix
+## 8. Lab: build the quantization matrix
+
+This lab is the measurement that settles the Kettle debate. It is also the Part 3 project (see the Build it section at the end of this lesson).
 
 ### 🧪 Try it yourself: the full quantization matrix
 
@@ -815,65 +918,21 @@ Apply these rules to every number in the matrix. A reviewer (or interviewer) che
 
 ---
 
-## ✅ Check yourself
+## How the story ends
 
-1. A model card says "W4A16, group size 128, asymmetric". What is stored, and roughly how many bits per weight does it cost?
-<details><summary>Answer</summary>
-Weights are stored as 4-bit integers (0-15) with one 16-bit scale and one 4-bit zero-point per group of 128 weights in a row. Activations stay in 16-bit. Cost: 4 + 16/128 + 4/128 ≈ 4.16 bits per weight, plus the embedding and LM head, which usually stay 16-bit.
-</details>
+You rent one RTX 4090 for an afternoon and run the lab. You fill in the matrix with one change per row. Your results follow the expected shape from section 8, and the table answers both engineers.
 
-2. Why does AWQ INT4 make TPOT at batch 1 about 2.5-3× better, but leave TTFT almost unchanged?
-<details><summary>Answer</summary>
-Decode at batch 1 is memory-bandwidth-bound: each step reads all weights, and INT4 weights are about 2.7× smaller in the file (5.6 GB vs 15.2 GB; per step about 4.5 GB vs 14.1 GB, because the 16-bit embedding table is not read in full). Prefill is compute-bound: the weights are multiplied by thousands of tokens, and W4A16 kernels unpack to FP16 and do the same FP16 FLOPs. So prefill gets no speedup and pays the unpack cost.
-</details>
+* **Memory.** BF16 weights take about 15.2 GB and leave room for about 21 conversations of 4,000 tokens. FP8 weights (8.7 GB) with FP8 KV leave about 398,000 tokens, about 99 conversations. AWQ INT4 (5.6 GB) with FP8 KV leaves about 506,000 tokens, about 126 conversations. The dinner rush fits again.
+* **Speed.** The ceiling at batch 1 goes from about 66 tokens/s (BF16) to about 180 tokens/s (AWQ INT4). Measured, INT4 is about 2.5-3× faster at concurrency 1. At concurrency 64 the gap shrinks, and FP8 often leads, because FP8 also speeds up prefill.
+* **Quality.** FP8 is within noise of BF16. AWQ INT4 shows a small drop, larger on GSM8K than on perplexity. A drop like 82.1 → 81.4 is "no measurable change (−0.7 ± 2.2)". The Kettle Help eval set (dev and holdout) is the tie-breaker: it shows if INT4 breaks the answer format or invents policies.
 
-3. On an H100 (989 dense BF16 TFLOPS, 3.35 TB/s), at about what batch size does INT4 weight-only decode stop being memory-bound?
-<details><summary>Answer</summary>
-Ridge point = 989 / 3.35 ≈ 295 FLOP/byte. BF16 decode intensity ≈ B; INT4 weight intensity ≈ 4B. So INT4 reaches the ridge at B ≈ 295 / 4 ≈ 74. Above that, INT4 has no bandwidth advantage and the unpack work is extra cost.
-</details>
-
-4. One weight in a group of 128 is 50× larger than the others. What happens with per-tensor INT4, and which methods help?
-<details><summary>Answer</summary>
-The outlier sets the scale, so the step size becomes larger than most normal weights, and they round to zero. Smaller groups limit the damage to one group. AWQ scales the salient channels so they use more steps. GPTQ compensates the rounding error in the remaining weights. For activation outliers, SmoothQuant moves the range from activations to weights. LLM.int8() keeps outlier features in FP16.
-</details>
-
-5. Your FP8 checkpoint runs on an A100 with no speedup in prefill. Why?
-<details><summary>Answer</summary>
-The A100 (Ampere) has no FP8 tensor cores. vLLM runs FP8 checkpoints there as weight-only W8A16 (Marlin kernels): it saves memory and helps decode bandwidth, but the matmul runs in 16-bit, so prefill compute is unchanged. FP8 compute needs compute capability 8.9 or higher (Ada, Hopper, Blackwell).
-</details>
-
-6. GSM8K drops from 81.0 to 79.8 after quantization (n = 1,319). Is that a real drop?
-<details><summary>Answer</summary>
-Standard error ≈ sqrt(0.8 × 0.2 / 1319) ≈ 1.1 points, so the 95% range is about ±2.2 points. A 1.2-point drop is inside the noise. Report "no measurable change", or run more evals (other seeds, other tasks, your own set) to reduce the noise.
-</details>
-
-7. How many tokens of KV cache do you save per GB by switching Llama-3.1-8B from BF16 KV to FP8 KV?
-<details><summary>Answer</summary>
-BF16 KV = 2 × 32 × 8 × 128 × 2 = 131,072 bytes per token, so 1 GB holds about 7,600 tokens. FP8 halves it to 65,536 bytes per token, about 15,300 tokens per GB. You gain about 7,600 tokens of capacity per GB.
-</details>
-
-8. Why can you not put llama.cpp's perplexity for Q4_K_M next to lm-eval's perplexity for AWQ in one column?
-<details><summary>Answer</summary>
-The tools use different windowing (context length, stride), different scoring units (llama.cpp reports per-token perplexity over its chunks; lm-eval's wikitext reports word perplexity, byte perplexity and bits per byte), and different text preprocessing. The absolute values are not comparable. Report each as a delta to a BF16 / fp16 baseline measured in the same tool.
-</details>
+So both engineers were partly right. "Just use 4-bit" is right for memory and for low-traffic latency. "4-bit breaks quality" is a claim you now check with error bars, on your own eval, before every switch. Kettle Help moves to the 24 GB card with the row that wins on its own holdout eval, plus `--kv-cache-dtype fp8`, so the dinner rush fits. You post the table and the chart in the team chat. The debate ends, because every claim now points to a cell.
 
 ---
 
-## 🎯 Interview angle
+## 🛠️ Build it: the Part 3 project
 
-Interviewers for inference roles probe whether you understand the **mechanism**, not the names. Typical questions and a strong answer shape:
-
-* **"Does INT4 make inference faster?"** Answer shape: "It depends on the regime. Weight-only INT4 cuts the bytes per decode step by about 3-4×, so at low batch, where decode is bandwidth-bound, TPOT improves 2.5-3×. Prefill and high-batch decode are compute-bound, and W4A16 still does FP16 math plus unpack work, so there is no gain or a small loss. On an H100 the crossover is around batch 74 by the roofline. If I need prefill speed, I use W8A8 FP8, which doubles tensor-core throughput."
-* **"FP8 vs INT8?"** "Both are 8 bits. FP8 has an exponent, so it handles outliers without SmoothQuant tricks, and dynamic per-token scales make it calibration-free. INT8 W8A8 is the option on Ampere, which has no FP8 tensor cores."
-* **"GPTQ vs AWQ?"** "Both are INT4 weight-only with groups of 128 and both use calibration data. GPTQ compensates rounding error column by column with second-order information. AWQ finds the 1% salient channels from activation sizes and scales them before rounding. AWQ is usually faster to run and less sensitive to the calibration set. In serving they use the same Marlin kernels, so the speed is similar; I choose by measured quality on my eval."
-* **"How do you know quantization did not hurt quality?"** "Three layers: perplexity delta to BF16 in the same tool, a task eval like GSM8K with standard errors, and a product eval set with a holdout. I report differences below 2 standard errors as no change, and I watch format failures like broken JSON, because they show up before factual errors."
-* **"How would you fit Llama 3.1 70B on one 80 GB GPU?"** "BF16 weights are 140 GB, so no. FP8 weights are 70 GB, which leaves almost no KV cache. INT4 AWQ weights are about 35-40 GB, which leaves about 35 GB for KV; with FP8 KV at 160 KiB per token that is about 210,000 tokens. Then I measure quality, because a 70B model at INT4 usually holds up better than a 7B model at INT4."
-
-Red flags interviewers listen for: "quantization is always faster", "perplexity went down so it is better", and numbers with no error bars or no hardware stated.
-
----
-
-## 📏 Deliverable / write the number down
+Build the quantization matrix as a small repo. Every later lesson in Part 3 adds to the same repo: [Lesson 9](speculative-decoding.md) adds a speculative decoding section, and [Lesson 10](kernels.md) adds a kernels section.
 
 ### The matrix (copy this template)
 
@@ -930,6 +989,64 @@ quant-matrix/
 ```
 
 Write five conclusions in the README, each with a pointer to a table cell. Example: "AWQ cuts TPOT at c=1 from __ ms to __ ms (2.7×) with GSM8K within noise (Δ −0.6 ± 2.2); at c=64 the gain falls to 1.2× (row 3, col 9)."
+
+---
+
+## ✅ Check yourself
+
+1. A model card says "W4A16, group size 128, asymmetric". What is stored, and roughly how many bits per weight does it cost?
+<details><summary>Answer</summary>
+Weights are stored as 4-bit integers (0-15) with one 16-bit scale and one 4-bit zero-point per group of 128 weights in a row. Activations stay in 16-bit. Cost: 4 + 16/128 + 4/128 ≈ 4.16 bits per weight, plus the embedding and LM head, which usually stay 16-bit.
+</details>
+
+2. Why does AWQ INT4 make TPOT at batch 1 about 2.5-3× better, but leave TTFT almost unchanged?
+<details><summary>Answer</summary>
+Decode at batch 1 is memory-bandwidth-bound: each step reads all weights, and INT4 weights are about 2.7× smaller in the file (5.6 GB vs 15.2 GB; per step about 4.5 GB vs 14.1 GB, because the 16-bit embedding table is not read in full). Prefill is compute-bound: the weights are multiplied by thousands of tokens, and W4A16 kernels unpack to FP16 and do the same FP16 FLOPs. So prefill gets no speedup and pays the unpack cost.
+</details>
+
+3. On an H100 (989 dense BF16 TFLOPS, 3.35 TB/s), at about what batch size does INT4 weight-only decode stop being memory-bound?
+<details><summary>Answer</summary>
+Ridge point = 989 / 3.35 ≈ 295 FLOP/byte. BF16 decode intensity ≈ B; INT4 weight intensity ≈ 4B. So INT4 reaches the ridge at B ≈ 295 / 4 ≈ 74. Above that, INT4 has no bandwidth advantage and the unpack work is extra cost.
+</details>
+
+4. One weight in a group of 128 is 50× larger than the others. What happens with per-tensor INT4, and which methods help?
+<details><summary>Answer</summary>
+The outlier sets the scale, so the step size becomes larger than most normal weights, and they round to zero. Smaller groups limit the damage to one group. AWQ scales the salient channels so they use more steps. GPTQ compensates the rounding error in the remaining weights. For activation outliers, SmoothQuant moves the range from activations to weights. LLM.int8() keeps outlier features in FP16.
+</details>
+
+5. Your FP8 checkpoint runs on an A100 with no speedup in prefill. Why?
+<details><summary>Answer</summary>
+The A100 (Ampere) has no FP8 tensor cores. vLLM runs FP8 checkpoints there as weight-only W8A16 (Marlin kernels): it saves memory and helps decode bandwidth, but the matmul runs in 16-bit, so prefill compute is unchanged. FP8 compute needs compute capability 8.9 or higher (Ada, Hopper, Blackwell).
+</details>
+
+6. GSM8K drops from 81.0 to 79.8 after quantization (n = 1,319). Is that a real drop?
+<details><summary>Answer</summary>
+Standard error ≈ sqrt(0.8 × 0.2 / 1319) ≈ 1.1 points, so the 95% range is about ±2.2 points. A 1.2-point drop is inside the noise. Report "no measurable change", or run more evals (other seeds, other tasks, your own set) to reduce the noise.
+</details>
+
+7. How many tokens of KV cache do you save per GB by switching Llama-3.1-8B from BF16 KV to FP8 KV?
+<details><summary>Answer</summary>
+BF16 KV = 2 × 32 × 8 × 128 × 2 = 131,072 bytes per token, so 1 GB holds about 7,600 tokens. FP8 halves it to 65,536 bytes per token, about 15,300 tokens per GB. You gain about 7,600 tokens of capacity per GB.
+</details>
+
+8. Why can you not put llama.cpp's perplexity for Q4_K_M next to lm-eval's perplexity for AWQ in one column?
+<details><summary>Answer</summary>
+The tools use different windowing (context length, stride), different scoring units (llama.cpp reports per-token perplexity over its chunks; lm-eval's wikitext reports word perplexity, byte perplexity and bits per byte), and different text preprocessing. The absolute values are not comparable. Report each as a delta to a BF16 / fp16 baseline measured in the same tool.
+</details>
+
+---
+
+## 🎯 Interview angle
+
+Interviewers for inference roles probe whether you understand the **mechanism**, not the names. Typical questions and a strong answer shape:
+
+* **"Does INT4 make inference faster?"** Answer shape: "It depends on the regime. Weight-only INT4 cuts the bytes per decode step by about 3-4×, so at low batch, where decode is bandwidth-bound, TPOT improves 2.5-3×. Prefill and high-batch decode are compute-bound, and W4A16 still does FP16 math plus unpack work, so there is no gain or a small loss. On an H100 the crossover is around batch 74 by the roofline. If I need prefill speed, I use W8A8 FP8, which doubles tensor-core throughput."
+* **"FP8 vs INT8?"** "Both are 8 bits. FP8 has an exponent, so it handles outliers without SmoothQuant tricks, and dynamic per-token scales make it calibration-free. INT8 W8A8 is the option on Ampere, which has no FP8 tensor cores."
+* **"GPTQ vs AWQ?"** "Both are INT4 weight-only with groups of 128 and both use calibration data. GPTQ compensates rounding error column by column with second-order information. AWQ finds the 1% salient channels from activation sizes and scales them before rounding. AWQ is usually faster to run and less sensitive to the calibration set. In serving they use the same Marlin kernels, so the speed is similar; I choose by measured quality on my eval."
+* **"How do you know quantization did not hurt quality?"** "Three layers: perplexity delta to BF16 in the same tool, a task eval like GSM8K with standard errors, and a product eval set with a holdout. I report differences below 2 standard errors as no change, and I watch format failures like broken JSON, because they show up before factual errors."
+* **"How would you fit Llama 3.1 70B on one 80 GB GPU?"** "BF16 weights are 140 GB, so no. FP8 weights are 70 GB, which leaves almost no KV cache. INT4 AWQ weights are about 35-40 GB, which leaves about 35 GB for KV; with FP8 KV at 160 KiB per token that is about 210,000 tokens. Then I measure quality, because a 70B model at INT4 usually holds up better than a 7B model at INT4."
+
+Red flags interviewers listen for: "quantization is always faster", "perplexity went down so it is better", and numbers with no error bars or no hardware stated.
 
 ---
 

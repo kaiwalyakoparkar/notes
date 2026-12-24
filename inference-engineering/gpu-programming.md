@@ -1,8 +1,43 @@
-# PyTorch, CUDA & Triton Basics
+# Lesson 15: PyTorch, CUDA & Triton Basics
 
-> **Back to:** [GPU Basics & the Roofline](gpu-basics.md) explains HBM bandwidth, FLOPS and why decode is memory-bound. [FlashAttention, CUDA Graphs, torch.compile](kernels.md) names the optimisations. This page goes one level lower: what a tensor is in memory, how a GPU runs your code, how to read a profiler trace, and how to write your own kernel.
+**Part 5: Going deeper** · about 8-10 hours (4 h reading, 4-6 h labs) · [previous lesson](capstone-router.md) · [next lesson](tensorrt-and-distributed.md)
 
-**Month 3** · approx 8-10 hours (4 h reading, 4-6 h labs) · after this page you can:
+> **Back to:** [GPU Basics & the Roofline](gpu-basics.md) explains HBM bandwidth, FLOPS and why decode is memory-bound. [FlashAttention, CUDA Graphs, torch.compile](kernels.md) names the optimisations. This lesson goes one level lower: what a tensor is in memory, how a GPU runs your code, how to read a profiler trace, and how to write your own kernel.
+
+## The story
+
+Kettle now runs well. The router from the Part 4 capstone is live, and the dashboards are green. You decide to apply for a senior role at a model lab, to see how good you have become.
+
+The first technical interview starts with one sentence: *"Write a fused softmax in Triton and tell me why it is faster."* You know what vLLM does. You do not yet know what happens **under** vLLM: how a GPU really runs one line of PyTorch.
+
+On the same day, a teammate shows you a test script. It runs Kettle's small 0.5B helper model on an H100 at 30 tokens/s. The roofline (the speed limit set by memory bandwidth and compute) from [Lesson 3](gpu-basics.md) says approx 3,000 tokens/s is possible. Is the GPU broken? No. The GPU waits for Python. Only a profiler trace (a timeline of what the CPU and GPU did) shows this.
+
+This lesson takes you one level below the serving engine. You learn PyTorch tensors and async execution, the CUDA model of threads, warps and blocks, the GPU memory levels, the profilers, and your first Triton kernels on a free Colab GPU. At the end you answer the interviewer, and you explain the 30 tokens/s.
+
+![The 30 tokens/s mystery](../assets/boards/inference/inf-gpu-programming-story.png)
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Tensor | a block of numbers in memory plus a note that says how to read it | a shelf of jars plus a reading guide |
+| Stride | how many numbers to skip to get to the next row or column | "next row = jump 4 jars" |
+| View | a new reading guide for the same numbers; nothing is copied | a second guide for the same shelf |
+| dtype | the size and format of each number (for example 2 bytes for BF16) | the size of each jar |
+| Kernel | one small program that runs on the GPU | one kitchen ticket |
+| Launch overhead | the CPU time needed to send one kernel to the GPU | the time the waiter needs to write one ticket |
+| CUDA stream | the queue of kernels that the GPU runs in order | the ticket rail above the stove |
+| Synchronize | make the CPU wait until the GPU has finished its queue | the waiter waits at the pass until the dish is ready |
+| Thread | one copy of the kernel, working on one small piece of the data | one cook |
+| Warp | 32 threads that do the same instruction at the same time | a row of 32 cooks who must chop together |
+| Block | a group of warps that run on one SM and share fast memory | one tray of work for one station |
+| SM (streaming multiprocessor) | one hardware work unit of the GPU; an H100 has 132 | one cooking station with its own counter |
+| Shared memory | small, very fast memory inside one SM | the counter next to the station |
+| Coalesced read | 32 threads read neighbouring bytes, so one memory trip serves them all | one full tray from the pantry, not 32 trips for one spoon |
+| Profiler | a tool that records what the CPU and GPU did over time | CCTV for the kitchen |
+| Triton | a Python-like language to write GPU kernels for one block of data | a recipe card for one tray, not for each cook |
+
+## What you will be able to do
 
 - Explain what a PyTorch tensor is in memory (pointer, shape, strides, dtype, device) and why `.contiguous()` sometimes costs a copy.
 - Explain threads, warps, blocks, grids and SMs, and map them to a real GPU (H100, T4).
@@ -14,9 +49,11 @@
 
 ## Why an inference engineer needs this layer
 
-You do not need to write CUDA to run vLLM. But when a number looks wrong, the answer is almost always at this layer. Interviewers at model labs and GPU clouds know this. They ask "why is this kernel slow?" more often than "what is attention?".
+**Picture it.** So far you learned how fast the chef cooks and how far the pantry is. This lesson is about the **kitchen tickets**: who writes them, how they queue, and how the cooks share the work.
 
-Here is the stack under one `vllm serve` call:
+You do not need to write CUDA (NVIDIA's language for GPU programs) to run vLLM. But when a number looks wrong, the answer is almost always at this layer. Interviewers at model labs and GPU clouds know this. They ask "why is this kernel slow?" more often than "what is attention?".
+
+Here is the stack under one `vllm serve` call. A GEMM is a big matrix multiply; cuBLAS is NVIDIA's library of fast GEMM kernels:
 
 ```text
 your request (HTTP, OpenAI API)
@@ -27,17 +64,21 @@ your request (HTTP, OpenAI API)
                           └── GPU: SMs, warps, registers, shared memory, HBM   <- this page, part 3
 ```
 
-Real example: an engineer sees 30 tokens/s for a 0.5B model on an H100. The roofline from [GPU Basics](gpu-basics.md) says approx 3,000 tokens/s is possible (1 GB of weights, 3.35 TB/s). The GPU is not slow. The GPU waits for Python to launch the next kernel. You can only see this in a profiler trace. This page teaches you to see it.
+Real example (the one from the story): an engineer sees 30 tokens/s for a 0.5B model on an H100. The roofline from [GPU Basics](gpu-basics.md) says approx 3,000 tokens/s is possible (1 GB of weights, 3.35 TB/s). The GPU is not slow. The GPU waits for Python to launch the next kernel. You can only see this in a profiler trace. This lesson teaches you to see it.
 
-Kitchen version: so far you have learned how fast the chef cooks and how far the pantry is. This page is about the **kitchen tickets**: who writes them, how they queue, and how the cooks share the work.
+Kitchen version: the chef can cook a dish in seconds. But if the waiter writes tickets slowly, the chef stands still most of the night.
 
 ---
 
-## Part 1: PyTorch internals for inference people
+## Section 1: PyTorch internals for inference people
 
 ### A tensor is a pointer plus a description
 
-A **tensor** is a block of memory plus metadata that says how to read it. The metadata has five parts:
+**Picture it.** Think of one long shelf of numbered jars. The jars never move. A tensor is that shelf plus a small reading guide: "start here, read 4 jars as one row, then go to the next row". A second guide can read the same jars in a different order, with no jar moved.
+
+![A tensor is a shelf of jars plus a reading guide](../assets/boards/inference/inf-gpu-programming-strides.png)
+
+**How it works.** A **tensor** is a block of memory plus metadata (a small description) that says how to read it. The metadata has five parts:
 
 | Part | Meaning | Example |
 |---|---|---|
@@ -116,10 +157,12 @@ mps: copy transposed    :    4.3 ms     126 GB/s
 **What to notice:**
 
 - `x.t()` has the same `data_ptr` as `x`. A transpose is free until something needs contiguous data.
-- The transposed copy moves the same bytes but reaches approx 35% less bandwidth (approx 1.5 times the time). It reads memory with a stride, so many bytes in each memory transaction are not used. Part 3 explains this ("coalesced access").
+- The transposed copy moves the same bytes but reaches approx 35% less bandwidth (approx 1.5 times the time). It reads memory with a stride, so many bytes in each memory transaction are not used. Section 3 explains this ("coalesced access").
 - The plain copy speed (approx 192 GB/s here) is the memory bandwidth you can really use on this machine. Compare it with your chip's spec sheet.
 
 ### dtypes: bytes decide speed
+
+**Picture it.** Each number sits in a jar. A smaller jar means more jars per trip from the pantry. The chef reads every jar of the recipe book once per token, so jar size sets the speed.
 
 For decode, every weight is read once per step. So **bytes per element is the speed knob**. You saw this in [Quantization](quantization.md). Here is the table at the PyTorch level:
 
@@ -136,7 +179,9 @@ Real example: a free Colab T4 has no fast BF16 support (it is a 2018 Turing GPU)
 
 ### Devices and the cost of `.to("cuda")`
 
-A **device** is the memory the bytes live in. Moving a tensor between devices is a copy over a bus. The bus is much slower than HBM:
+**Picture it.** The GPU's own memory (HBM) is the pantry next to the stove. CPU RAM is a warehouse across the street. The road between them (the PCIe bus) is narrow. Bringing a full recipe book over that road takes a long time.
+
+A **device** is the memory the bytes live in. Moving a tensor between devices is a copy over a bus. The bus is much slower than HBM. NVLink is NVIDIA's fast direct cable between GPUs; PCIe is the normal slot that connects a GPU to the CPU:
 
 | Path | Approx bandwidth | Time to move 16 GB (Llama-3.1-8B in BF16) |
 |---|---|---|
@@ -150,7 +195,9 @@ This is why model loading takes seconds to minutes (see [TensorRT-LLM & Distribu
 
 ### The dispatcher: why one PyTorch op costs microseconds of CPU
 
-When you write `y = x + 1`, PyTorch does not add numbers in Python. It sends the call to the **dispatcher**. The dispatcher is a lookup table in C++. It reads the tensor's device, dtype and flags (for example "autograd needed?"). Then it picks the right kernel: a CUDA kernel for `cuda`, a Metal kernel for `mps`, a CPU loop for `cpu`.
+**Picture it.** Every ticket goes through a front desk first. The desk checks the order: which kitchen (CPU, NVIDIA GPU or Mac GPU), which jar size, do we need to keep notes for training? Then it sends the ticket to the right cook. The check is fast, but it is not free, and it happens for every ticket.
+
+When you write `y = x + 1`, PyTorch does not add numbers in Python. It sends the call to the **dispatcher**. The dispatcher is a lookup table in C++. It reads the tensor's device, dtype and flags (for example "autograd needed?"; autograd is the bookkeeping PyTorch does for training). Then it picks the right kernel: a CUDA kernel for `cuda`, a Metal kernel for `mps`, a CPU loop for `cpu`.
 
 ```text
 x + 1
@@ -161,7 +208,7 @@ x + 1
   -> launch the kernel on the current CUDA stream  (returns at once)
 ```
 
-Each step costs CPU time. In eager PyTorch, one op costs approx 5-10 µs of CPU work, even if the GPU work takes 2 µs. This is **launch overhead**.
+Each step costs CPU time (microseconds, µs: millionths of a second). In eager PyTorch, one op costs approx 5-10 µs of CPU work, even if the GPU work takes 2 µs. This is **launch overhead**.
 
 Do the arithmetic for one decode step of Llama-3.1-8B (32 layers):
 
@@ -180,6 +227,8 @@ Two cheap habits remove some of the overhead:
 - Avoid Python work between ops in the hot loop (no `.item()`, no `print`, no list building per token). Each `.item()` forces a sync, explained next.
 
 ### Eager mode, streams and async execution
+
+**Picture it.** The waiter (Python) pins tickets on a rail and walks away at once. The cooks (the GPU) take tickets from the rail in order, later. If you stop your stopwatch when the waiter walks away, you time the waiter, not the cooking.
 
 PyTorch runs in **eager mode** by default: each line runs when Python reaches it. But "runs" means "is queued". A CUDA kernel launch only puts the kernel in a queue called a **CUDA stream**. The call returns to Python at once. The GPU runs the queue in order, later.
 
@@ -254,11 +303,13 @@ print(f"{start.elapsed_time(end):.2f} ms")   # GPU time between the two events
 
 ---
 
-## Part 2: the CUDA programming model
+## Section 2: the CUDA programming model
 
 ### Threads, warps, blocks, grids, SMs
 
-A **kernel** is a function that runs on the GPU. When you launch it, you do not say "run this once". You say "run this on N threads at the same time". The GPU groups those threads in a fixed hierarchy:
+**Picture it.** A big order comes in: "add these two lists of 67 million numbers". One cook cannot do it alone. The head chef splits the order into trays, gives each tray to a station, and each station has rows of 32 cooks who work in step. Every cook reads a small card: "you are cook 5 on tray 3, so you do item 773".
+
+**How it works.** A **kernel** is a function that runs on the GPU. When you launch it, you do not say "run this once". You say "run this on N threads at the same time". The GPU groups those threads in a fixed hierarchy:
 
 ![Who does the work: threads, warps, blocks, grid](../assets/boards/inference/inf-gpu-programming-hierarchy.png)
 
@@ -356,7 +407,7 @@ blocks=262144 threads/block=256  time=3.4 ms  bandwidth=235 GB/s
 - The kernel reads 2 arrays and writes 1, so it moves 3 × 256 MB per run. It does one add per 12 bytes. Its arithmetic intensity is approx 0.08 FLOP/byte, far left on the roofline. It is purely memory-bound.
 - You reach approx 70-80% of the spec bandwidth. Nobody reaches 100%. Treat approx 75-90% of spec as "good" for a memory-bound kernel.
 - Change `threads` to 32 and to 1024. With 32 the time gets worse (too few warps per block to hide latency); 128-512 usually gives the same time. This is occupancy at work.
-- `-arch=sm_75` is the T4's compute capability. Use `sm_80` for A100, `sm_89` for L4/RTX 4090, `sm_90` for H100.
+- `-arch=sm_75` is the T4's compute capability (NVIDIA's version number for a GPU generation). Use `sm_80` for A100, `sm_89` for L4/RTX 4090, `sm_90` for H100.
 
 ### Tensor Cores: the other kind of cook
 
@@ -370,9 +421,11 @@ That is why your GEMMs must be in BF16, FP16, FP8 or INT8 to be fast: Tensor Cor
 
 ---
 
-## Part 3: the GPU memory model
+## Section 3: the GPU memory model
 
-The previous pages treated the GPU as "cores plus HBM". In reality there are four levels of memory. Each level closer to the cores is smaller and much faster.
+**Picture it.** A cook keeps a few things in their hands (registers). The station has a small counter (shared memory). The kitchen has a side shelf that everyone shares (L2 cache). The big pantry is far away (HBM). Every step closer to the cook is smaller and faster. A good recipe walks to the pantry once, keeps everything on the counter, and walks back once.
+
+**How it works.** The previous lessons treated the GPU as "cores plus HBM". In reality there are four levels of memory. Each level closer to the cores is smaller and much faster.
 
 ![GPU memory hierarchy](../assets/boards/inference/inf-gpu-programming-memory.png)
 
@@ -392,6 +445,10 @@ The one rule from this table: **read from HBM once, keep the data close, do all 
 - **Quantized GEMM kernels** (AWQ, GPTQ, Marlin) read 4-bit weights from HBM and convert them to FP16 in registers, so HBM traffic stays at 4 bits per weight.
 
 ### Coalesced access
+
+**Picture it.** The pantry only hands out full trays of 32 spoons. If the 32 cooks of a row each want the spoon next to their neighbour's, one tray serves them all. If each cook wants a spoon from a different shelf, the pantry sends up to 32 trays and 31 spoons on each tray go back unused.
+
+![Coalesced reads](../assets/boards/inference/inf-gpu-programming-coalesced.png)
 
 HBM is read in wide chunks (sectors of 32 bytes, cache lines of 128 bytes). When the 32 threads of a warp read 32 neighbouring 4-byte values, the hardware joins them into one 128-byte transaction. This is a **coalesced** read and it runs at full bandwidth.
 
@@ -414,7 +471,11 @@ H100 ridge point            ~989 TFLOPS / 3.35 TB/s = ~295
 
 ---
 
-## Part 4: profiling
+## Section 4: profiling
+
+**Picture it.** First you watch the whole kitchen on CCTV to see who stands still. Only then do you time one cook with a stopwatch.
+
+![Profiling: find WHERE first, then ask WHY](../assets/boards/inference/inf-gpu-programming-profilers.png)
 
 You cannot optimise what you cannot see. Two tools cover almost every case:
 
@@ -425,6 +486,8 @@ You cannot optimise what you cannot see. Two tools cover almost every case:
 | **Nsight Compute** (`ncu`) | Why is **this one kernel** slow? Memory-bound or compute-bound? Occupancy? Cache hit rate? | one kernel, hardware counters | free, NVIDIA, slow (replays the kernel many times) |
 
 Use them in this order: `torch.profiler` or `nsys` first to find **which** kernel or gap matters, then `ncu` on that one kernel. Running `ncu` on a whole serving process is a common beginner mistake. It replays every kernel tens of times and the run takes hours.
+
+(NCCL, in the table, is NVIDIA's library that moves data between GPUs. CUDA API calls are the CPU-side calls that launch kernels and copy memory.)
 
 ### 🧪 Try it yourself: profile a decode step and open it in Perfetto
 
@@ -453,7 +516,7 @@ prof.export_chrome_trace("decode_trace.json")
 print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=12))
 ```
 
-Then download `decode_trace.json` (Colab file panel) and drag it into **https://ui.perfetto.dev** (or `chrome://tracing`).
+Then download `decode_trace.json` (Colab file panel) and drag it into **https://ui.perfetto.dev** (or `chrome://tracing`). Perfetto is a free trace viewer that runs in your browser.
 
 Expected result (approx, T4, eager Hugging Face):
 
@@ -464,7 +527,7 @@ Expected result (approx, T4, eager Hugging Face):
 **What to notice:**
 
 - Roofline check: 1 GB of fp16 weights ÷ 320 GB/s ≈ 3 ms per token is the memory-bound floor. If you measure approx 25 ms, the GPU works approx 10-15% of the time. The step is **launch-bound** (CPU-bound), not memory-bound.
-- Count the kernels in one step: a few hundred. Multiply by approx 5-10 µs of CPU each and you get the step time. This is the arithmetic from Part 1, now on screen.
+- Count the kernels in one step: a few hundred. Multiply by approx 5-10 µs of CPU each and you get the step time. This is the arithmetic from Section 1, now on screen.
 - Fix ideas you can test: `model.generation_config.cache_implementation = "static"` plus `torch.compile` (Hugging Face "static cache" recipe), or serve with vLLM, which uses CUDA graphs. Re-profile and compare the GPU-busy share.
 
 ### Reading a decode-step trace
@@ -522,11 +585,13 @@ Real example: a decode GEMV at batch 1 shows approx 80-90% memory throughput and
 
 ---
 
-## Part 5: Triton basics
+## Section 5: Triton basics
 
 ### Why Triton
 
-Writing a fast CUDA kernel means you handle threads, warps, shared memory, coalescing and Tensor Core instructions by hand. **Triton** is a Python-based language and compiler from OpenAI. You write the kernel for **one block of data**, and the compiler handles threads, shared memory and vectorised loads.
+**Picture it.** In CUDA you write instructions for **one cook**, and you also plan the trays, the counter space and the walks to the pantry yourself. In Triton you write one recipe card for **one tray**, and the compiler (a tool that turns your code into GPU instructions) plans the cooks and the counter for you.
+
+**How it works.** Writing a fast CUDA kernel means you handle threads, warps, shared memory, coalescing and Tensor Core instructions by hand. **Triton** is a Python-based language and compiler from OpenAI. You write the kernel for **one block of data**, and the compiler handles threads, shared memory and vectorised loads.
 
 Triton matters for inference engineers because:
 
@@ -592,7 +657,7 @@ for size in [2**16, 2**20, 2**24, 2**26]:
     print(row)
 ```
 
-`triton.testing.do_bench` runs warm-ups, synchronizes and returns a time in milliseconds. It handles the async trap from Part 1.
+`triton.testing.do_bench` runs warm-ups, synchronizes and returns a time in milliseconds. It handles the async trap from Section 1.
 
 Expected output (approx, T4; spec bandwidth 320 GB/s):
 
@@ -612,7 +677,7 @@ n=2^26  torch    245 GB/s | triton BS=128    210 GB/s | triton BS=1024   245 GB/
 
 ### 🧪 Try it yourself: Triton fused softmax
 
-Softmax is the classic fusion example, and it is inside every attention layer. The unfused version in eager PyTorch launches several kernels. Each one reads its input from HBM and writes its output back.
+Softmax (the step that turns a row of scores into probabilities that add up to 1) is the classic fusion example, and it is inside every attention layer. The unfused version in eager PyTorch launches several kernels. Each one reads its input from HBM and writes its output back.
 
 ![Kernel fusion: fewer walks to the pantry](../assets/boards/inference/inf-gpu-programming-fusion.png)
 
@@ -692,11 +757,11 @@ correct
 
 ---
 
-## How this maps to the earlier pages
+## How this maps to the earlier lessons
 
-Everything in the Optimisation weeks is one of the ideas from this page, applied with care:
+Everything in Part 3 ("Making it faster") is one of the ideas from this lesson, applied with care:
 
-| Earlier page | Technique | The idea from this page |
+| Earlier lesson | Technique | The idea from this lesson |
 |---|---|---|
 | [kernels.md](kernels.md) | FlashAttention | tiling into shared memory + fusion + online softmax: the N×N matrix never goes to HBM |
 | [kernels.md](kernels.md) | CUDA graphs | remove launch overhead: one launch replays hundreds of kernels, no gaps in the trace |
@@ -707,7 +772,55 @@ Everything in the Optimisation weeks is one of the ideas from this page, applied
 | [gpu-basics.md](gpu-basics.md) | roofline | arithmetic intensity rises when data is reused from shared memory |
 | [parallelism.md](parallelism.md) | tensor parallelism | NCCL all-reduce kernels appear in the trace; their share of step time is the cost of TP |
 
-FlashAttention is "Triton softmax done well, for attention". Tri Dao's insight was not new maths. It was the memory hierarchy in Part 3: do the work in SRAM, and accept more FLOPs to move fewer bytes. Read the paper with this page open (see [papers.md](papers.md)).
+FlashAttention is "Triton softmax done well, for attention". Tri Dao's insight was not new maths. It was the memory hierarchy in Section 3: do the work in SRAM, and accept more FLOPs to move fewer bytes. Read the paper with this lesson open (see [papers.md](papers.md)).
+
+---
+
+## How the story ends
+
+Back to the interview. You write the 15-line Triton softmax from the Triton section on the whiteboard. You say the mask out loud, and you explain the `other=-float("inf")` fill. Then you explain why it is faster, with numbers:
+
+- Softmax is memory-bound: it does approx 1 FLOP per byte, far below the H100 ridge point of approx 295.
+- The unfused eager version runs 5 kernels. It reads approx 5MN and writes approx 3MN elements, so approx 8MN in total.
+- The fused kernel reads MN and writes MN: approx 4 times less traffic, so up to approx 4 times faster. On the T4 lab the naive version reached approx 50-60 GB/s and your Triton kernel approx 200-240 GB/s.
+- The same idea, done chunk by chunk with an online softmax, is FlashAttention.
+
+Then the 30 tokens/s mystery. You profile the script and open the trace in Perfetto. The GPU row is mostly empty, with thin kernel slivers. At 30 tokens/s one step takes approx 33 ms, but the GPU work in it adds up to well under 1 ms. The rest is Python: launching a few hundred kernels (approx 5-10 µs each in the best case), plus the Python code of the generate loop between them. The step is launch-bound (CPU-bound), not memory-bound. Serving the model with vLLM (CUDA graphs and fused kernels) fills the gaps. You give the interviewer one roofline number, one measured number and one trace. That is the answer shape model labs look for.
+
+---
+
+## 🛠️ Build it
+
+Create `kernels-lab/` in your Part 3 repo (the quantization and kernels repo) or a new repo `gpu-basics-lab`:
+
+```text
+kernels-lab/
+  README.md              # GPU model, driver, torch + triton versions, date, cost of the rented GPU
+  strides_demo.py        # Mac: strides + transposed copy
+  async_demo.py          # Mac: fake vs real TFLOP/s
+  add.cu                 # CUDA vector add
+  triton_add.py
+  triton_softmax.py
+  profile_decode.py      # trace + table
+  results/
+    add_bandwidth.csv
+    softmax_bandwidth.csv
+    decode_trace.json    # (or a screenshot of Perfetto)
+  charts/
+    softmax_gbps.png     # x = N columns, y = GB/s, 3 lines (naive, torch, triton), dashed line = spec bandwidth
+```
+
+Results table template:
+
+| Kernel | Size | Time (ms) | Achieved GB/s | % of spec bandwidth | Notes |
+|---|---|---|---|---|---|
+| CUDA add | 2^26 fp32 | | | | |
+| Triton add BS=1024 | 2^26 fp32 | | | | |
+| naive softmax | 4096 × 4096 | | | | |
+| Triton softmax | 4096 × 4096 | | | | |
+| decode step, HF eager, Qwen2.5-0.5B | batch 1 | | (n/a) | GPU busy %: | launch-bound? |
+
+Write one paragraph under the chart: "Fusion cut softmax HBM traffic by approx X times; measured speed-up Y times; the gap is because ...". Every claim gets a chart.
 
 ---
 
@@ -771,41 +884,6 @@ Strong candidates always give a number and compare it with the hardware limit. W
 
 ---
 
-## 📏 Deliverable / write the number down
-
-Create `kernels-lab/` in your Week 5-6 repo (or a new repo `gpu-basics-lab`):
-
-```text
-kernels-lab/
-  README.md              # GPU model, driver, torch + triton versions, date, cost of the rented GPU
-  strides_demo.py        # Mac: strides + transposed copy
-  async_demo.py          # Mac: fake vs real TFLOP/s
-  add.cu                 # CUDA vector add
-  triton_add.py
-  triton_softmax.py
-  profile_decode.py      # trace + table
-  results/
-    add_bandwidth.csv
-    softmax_bandwidth.csv
-    decode_trace.json    # (or a screenshot of Perfetto)
-  charts/
-    softmax_gbps.png     # x = N columns, y = GB/s, 3 lines (naive, torch, triton), dashed line = spec bandwidth
-```
-
-Results table template:
-
-| Kernel | Size | Time (ms) | Achieved GB/s | % of spec bandwidth | Notes |
-|---|---|---|---|---|---|
-| CUDA add | 2^26 fp32 | | | | |
-| Triton add BS=1024 | 2^26 fp32 | | | | |
-| naive softmax | 4096 × 4096 | | | | |
-| Triton softmax | 4096 × 4096 | | | | |
-| decode step, HF eager, Qwen2.5-0.5B | batch 1 | | (n/a) | GPU busy %: | launch-bound? |
-
-Write one paragraph under the chart: "Fusion cut softmax HBM traffic by approx X times; measured speed-up Y times; the gap is because ...". Every claim gets a chart.
-
----
-
 ## 📚 Go deeper
 
 - *PyTorch internals*, Edward Z. Yang (blog, 2019): strides, the dispatcher, how a tensor is laid out. http://blog.ezyang.com/2019/05/pytorch-internals/
@@ -815,6 +893,6 @@ Write one paragraph under the chart: "Fusion cut softmax HBM traffic by approx X
 - *PyTorch Profiler* recipe: https://pytorch.org/tutorials/recipes/recipes/profiler_recipe.html
 - *Perfetto UI*: https://ui.perfetto.dev
 - *Nsight Systems* and *Nsight Compute* user guides (NVIDIA docs).
-- *Making Deep Learning Go Brrrr From First Principles*, Horace He (blog): compute-bound vs memory-bound vs overhead-bound, the best single read for this page. https://horace.io/brrr_intro.html
+- *Making Deep Learning Go Brrrr From First Principles*, Horace He (blog): compute-bound vs memory-bound vs overhead-bound, the best single read for this lesson. https://horace.io/brrr_intro.html
 - *Programming Massively Parallel Processors*, Hwu, Kirk, El Hajj (book, 4th edition): the textbook if you want to write CUDA seriously.
 - GPU MODE lectures and Discord (community): kernel-writing lectures, many on Triton and CUDA for LLMs.

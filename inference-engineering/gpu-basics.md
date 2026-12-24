@@ -1,8 +1,48 @@
-# GPU Basics & the Roofline
+# Lesson 3: GPU Basics & the Roofline
 
-> **Back to:** [Inference Engineering (intro)](../ai-engineering/inference.md) said "decode is slow because of memory, not maths". [KV Cache Math](kv-cache.md) counted the bytes. This page explains the hardware that moves those bytes, and gives you one model (the roofline) to predict the speed of any GPU before you rent it.
+**Part 1: How inference works** · about 3 hours (1.5 h reading, 1.5 h labs) · [previous lesson](kv-cache.md) · [next lesson](first-benchmark.md)
 
-**Week 2** · about 3 hours (1.5 h reading, 1.5 h labs) · after this page you can:
+> **Before this lesson:** [Inference Engineering (intro)](../ai-engineering/inference.md) said "decode is slow because of memory, not maths". [KV Cache Math](kv-cache.md) counted the bytes. This lesson explains the hardware that moves those bytes, and gives you one model (the roofline) to predict the speed of any GPU before you rent it.
+
+---
+
+## The story
+
+Remember the full shelf of notebooks in [Lesson 2](kv-cache.md)? Kettle now plans its memory with the KV cache formula. But Kettle Agent users still say the answers type out slowly.
+
+The CTO has a plan: "Rent a GPU with three times the FLOPS (the maths operations per second)." The team moves Kettle Agent's Llama-3.1-8B from an A100 80GB (312 TFLOP/s) to an H100 (989 TFLOP/s). That is 3.2× the compute. Everybody expects the typing to get 3× faster.
+
+You measure TPOT again. Long prompts are now read much faster. But the writing speed per user rises only ~1.6×: the single-user ceiling goes from ~127 to ~209 tokens/s. The rent went up too.
+
+Why? In this lesson, you find out that the chef is fast, but **the walk to the pantry** sets the pace. You also find the trick that makes each walk count: serve many guests per walk. At the end, the CTO asks you to rent a GPU for Kettle's first real benchmark, and you pick it by bandwidth and price, not by FLOPS.
+
+![3× the chefs, only 1.6× the writing speed](../assets/boards/inference/inf-gpu-basics-story.png)
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| **FLOP** | One floating point operation: one multiply or one add | One cut with a knife |
+| **TFLOP/s** | 10¹² FLOPs per second: how fast the GPU can do maths | How fast the chefs can cut |
+| **SM** (streaming multiprocessor) | One of the many identical processors on a GPU chip | One cooking station |
+| **Tensor core** | A unit inside an SM that multiplies small matrices (tables of numbers) in one step | A food processor at each station |
+| **HBM / VRAM** | The GPU's main memory, next to the chip | The pantry shelf |
+| **GDDR** | A cheaper, slower kind of GPU memory used in gaming and small GPUs | A pantry with a narrow door |
+| **SRAM** | Very small, very fast memory on the chip itself | The cutting board |
+| **Memory bandwidth** | How many bytes per second the memory can deliver to the cores | How fast the cooks walk to the pantry and back |
+| **Arithmetic intensity** | FLOPs done for each byte read from memory | How many plates you make per pantry trip |
+| **Memory-bound** | The work waits for data, not for maths | The chef waits for the walk |
+| **Compute-bound** | The work waits for maths, not for data | The ingredients wait for the chef |
+| **Roofline / ridge point** | A chart of both speed limits; the ridge is where they meet | The point where walking and cutting take the same time |
+| **Tensor parallelism** | Splitting one model over several GPUs that work on every token together | Eight kitchens cook one dish together |
+| **NVLink / PCIe** | Fast GPU-to-GPU links / the normal, slower computer bus | A wide corridor / a narrow road between kitchens |
+| **nvidia-smi** | NVIDIA's command that shows the GPU's memory, use and power | The kitchen's status board |
+
+---
+
+## What you will be able to do
 
 * Name the parts of a GPU that matter for inference (SMs, tensor cores, SRAM, L2, HBM) and give their sizes and speeds.
 * Calculate arithmetic intensity for decode and prefill, and say if a step is memory-bound or compute-bound.
@@ -12,36 +52,38 @@
 
 ---
 
-## Why this page exists
+## Why this matters
 
-A real decision you will make in Week 2: *"Should I rent an L4 at ~$0.60/h or an H100 at ~$2.50/h for my benchmark?"* The H100 has ~8× the compute of the L4. For decode it is ~11× faster, because it has ~11× the memory bandwidth. For your small model at low concurrency, the L4 may be the better deal.
+A real decision you will make in [Lesson 4](first-benchmark.md): *"Should I rent an L4 at ~$0.60/h or an H100 at ~$2.50/h for my benchmark?"* The H100 has ~8× the compute of the L4. For decode it is ~11× faster, because it has ~11× the memory bandwidth. For your small model at low concurrency, the L4 may be the better deal.
 
 You cannot answer this from "the H100 is the best GPU". You need two numbers from each datasheet (peak FLOP/s and memory bandwidth) and one idea (arithmetic intensity). With those, you can predict decode speed within a factor of ~1.5-2 before you spend money. Interviewers at GPU clouds ask exactly this.
 
-**The kitchen version** (continued from the intro): the GPU cores are a team of very fast chefs. The weights sit on the pantry shelf (HBM, the GPU's main memory). For every token, the chefs must carry **every ingredient** (every weight) from the pantry to the cutting board. The chefs are fast; the walk is slow. **Memory bandwidth is the speed of that walk.**
+**Picture it: the kitchen** (continued from the intro). The GPU cores are a team of very fast chefs. The weights sit on the pantry shelf (HBM, the GPU's main memory). For every token, the chefs must carry **every ingredient** (every weight) from the pantry to the cutting board. The chefs are fast; the walk is slow. **Memory bandwidth is the speed of that walk.**
 
 ---
 
 ## GPU anatomy for software people
 
+**Picture it.** A GPU is a huge kitchen with 132 cooking stations. Each station has normal cooks and a few food processors that chop a whole tray in one push. Next to every station is a tiny cutting board. Far away is the big pantry shelf. Even further, across the street, is a warehouse.
+
 ![Inside an H100](../assets/boards/inference/inf-gpu-basics-memory.png)
 
 ### The chefs: SMs, CUDA cores, tensor cores
 
-A GPU is a chip with many identical processors called **SMs** (streaming multiprocessors). An H100 SXM has 132 SMs. An A100 has 108. An L4 has 58. Each SM runs many threads at the same time and has two kinds of maths units:
+**How it works.** A GPU is a chip with many identical processors called **SMs** (streaming multiprocessors). An H100 SXM has 132 SMs. An A100 has 108. An L4 has 58. Each SM runs many threads at the same time and has two kinds of maths units:
 
 * **CUDA cores:** general units that do one floating point multiply-add per clock each. An H100 SM has 128 FP32 CUDA cores. All together: ~67 TFLOP/s in FP32.
 * **Tensor cores:** units that multiply small **matrices** in one operation. An H100 SM has 4 (fourth generation). All together: ~989 TFLOP/s in BF16, ~1,979 TFLOP/s in FP8 (dense, no sparsity).
 
-Tensor cores give ~15× more FLOP/s than CUDA cores. LLM inference is almost all matrix multiplication (weights × activations), so **tensor cores do nearly all the useful work**. This is also why number formats matter: the H100's tensor cores run FP8 at twice the BF16 rate, and the A100 has no FP8 tensor cores at all.
+Tensor cores give ~15× more FLOP/s than CUDA cores. LLM inference is almost all matrix multiplication (weights × activations), so **tensor cores do nearly all the useful work**. This is also why number formats matter: the H100's tensor cores run FP8 at twice the BF16 rate, and the A100 has no FP8 tensor cores at all. (FP8 is an 8-bit number format: 1 byte per value instead of 2 for BF16.)
 
 > 🙋 **Question:** *"What is a FLOP, and what does TFLOP/s mean?"*
 >
-> A **FLOP** is one floating point operation: one multiply or one add. Multiplying a 4,096-long vector by a 4,096 × 4,096 matrix takes 4,096 × 4,096 multiplies and the same number of adds: ~33.6 million FLOPs. **TFLOP/s** is 10¹² FLOPs per second. An H100 could do that matrix-vector product ~29 million times per second, **if** the matrix were already next to the cores. It is not, and that fact is the subject of this page.
+> A **FLOP** is one floating point operation: one multiply or one add. Multiplying a 4,096-long vector by a 4,096 × 4,096 matrix takes 4,096 × 4,096 multiplies and the same number of adds: ~33.6 million FLOPs. **TFLOP/s** is 10¹² FLOPs per second. An H100 could do that matrix-vector product ~29 million times per second, **if** the matrix were already next to the cores. It is not, and that fact is the subject of this lesson.
 
 > 🙋 **Question:** *"Datasheets show two numbers, for example 989 and 1,979 TFLOPS for BF16. Which one is real?"*
 >
-> The bigger one assumes **2:4 structured sparsity** (half of the weights forced to zero in a fixed pattern). LLM serving almost never uses it. Use the **dense** number. On this page, every TFLOP/s value is dense. When a vendor slide looks too good, check for "with sparsity" in the footnote.
+> The bigger one assumes **2:4 structured sparsity** (half of the weights forced to zero in a fixed pattern). LLM serving almost never uses it. Use the **dense** number. In this lesson, every TFLOP/s value is dense. When a vendor slide looks too good, check for "with sparsity" in the footnote.
 
 ### The memory hierarchy: from the chef's hands to the warehouse
 
@@ -57,7 +99,7 @@ Each level is bigger and slower than the one before. Numbers for an H100 SXM (ap
 
 A published reference point: the FlashAttention paper (2022) gives A100 numbers of ~19 TB/s for on-chip SRAM (~20 MB in total) vs ~1.5 TB/s for HBM (40 GB). **SRAM is roughly 10× faster than HBM and ~2,000× smaller.**
 
-Three consequences you will meet in later pages:
+Three consequences you will meet in later lessons:
 
 1. **The weights do not fit on chip.** 16 GB of weights cannot sit in ~80 MB of SRAM, registers and L2. Every decode step must stream them from HBM.
 2. **Good kernels keep data on chip.** FlashAttention is fast because it computes attention in tiles that stay in SRAM, instead of writing a big intermediate matrix to HBM and reading it back. See [FlashAttention, CUDA Graphs, torch.compile](kernels.md).
@@ -71,7 +113,9 @@ Three consequences you will meet in later pages:
 
 ## FLOPS vs memory bandwidth
 
-Every GPU has two speed limits:
+**Picture it.** To cook one plate, the chef needs time to cut and time to fetch the ingredients. If the pantry is far away, a faster chef does not help. If the ingredients are already on the board, a faster walk does not help. The slower of the two sets the time.
+
+**How it works.** Every GPU has two speed limits:
 
 * **Peak compute:** how many FLOPs per second the tensor cores can do. H100: ~989 TFLOP/s (BF16).
 * **Memory bandwidth:** how many bytes per second HBM can deliver. H100: ~3.35 TB/s.
@@ -82,7 +126,7 @@ Any piece of work needs some FLOPs and some bytes. The time it takes is set by *
 time ≈ max( FLOPs ÷ peak FLOP/s ,  bytes ÷ bandwidth )
 ```
 
-Worked example: one decode step of Llama-3.1-8B in BF16, one user, on an H100.
+**The numbers.** Worked example: one decode step of Llama-3.1-8B in BF16, one user, on an H100.
 
 ```
 FLOPs  ≈ 2 × 8e9 parameters = 1.6e10 FLOPs     →  1.6e10 ÷ 989e12 = 0.016 ms
@@ -96,7 +140,9 @@ The maths takes 0.016 ms. The walk to the pantry takes 4.8 ms. **The tensor core
 
 ## Arithmetic intensity
 
-**Arithmetic intensity** is the number of FLOPs you do for each byte you read from memory:
+**Picture it.** The chef walks to the pantry and carries back one ingredient. With one guest, that ingredient goes into one plate. With 64 guests, the same ingredient goes into 64 plates. The walk is the same. The work per walk is 64× more. That ratio, work per walk, is **arithmetic intensity**.
+
+**How it works.** **Arithmetic intensity** is the number of FLOPs you do for each byte you read from memory:
 
 ```
 arithmetic intensity = FLOPs ÷ bytes moved     (unit: FLOP/byte)
@@ -149,9 +195,11 @@ Each weight is read **once** and used `N` times. Worked numbers with `d = 4,096`
 
 ## The roofline model
 
+**Picture it.** Draw one chart for the kitchen. Left to right: how many plates you make per pantry trip. Bottom to top: how much food comes out per second. At first, more plates per trip means more food: the walk is the limit (a slanted line). At some point, the chefs cannot cut faster: the line becomes a flat roof. The corner is the **ridge point**.
+
 ![The roofline](../assets/boards/inference/inf-gpu-basics-roofline.png)
 
-The **roofline model** (Williams, Waterman and Patterson, 2009) puts both limits into one picture:
+**How it works.** The **roofline model** (Williams, Waterman and Patterson, 2009) puts both limits into one picture:
 
 ```
 attainable FLOP/s = min( peak FLOP/s ,  bandwidth × arithmetic intensity )
@@ -307,14 +355,16 @@ On an H100, expect roughly 40-60 µs and 2.3-3 TB/s at 1 token, and several hund
 
 ## Why decode is bandwidth-bound, and the tokens/s ceiling
 
-Put it together. In one decode step, the GPU must read **all weights once** (shared by the whole batch) plus **each user's KV cache**. For small batches the compute is negligible. So:
+**Picture it.** To write one token, the chef must carry the whole recipe book from the pantry once. A heavier book means a slower trip. A faster corridor means a faster trip. So the best possible writing speed is simply "corridor speed ÷ book weight". This is the answer to Kettle's mystery: the H100's corridor is only 1.6× faster than the A100's.
+
+**How it works.** Put it together. In one decode step, the GPU must read **all weights once** (shared by the whole batch) plus **each user's KV cache**. For small batches the compute is negligible. So:
 
 ```
 tokens/s ceiling for one user ≈ memory bandwidth ÷ bytes read per step
 bytes read per step ≈ weight bytes + that user's KV cache bytes
 ```
 
-Worked ceilings for one user with a short context (weights only):
+**The numbers.** Worked ceilings for one user with a short context (weights only):
 
 | GPU (bandwidth) | Llama-3.1-8B BF16 (16 GB) | Llama-3.1-8B 4-bit (~4.9 GB) | Qwen2.5-1.5B BF16 (3.1 GB) |
 |---|---|---|---|
@@ -327,9 +377,9 @@ Worked ceilings for one user with a short context (weights only):
 
 Real engines reach roughly 50-85% of the ceiling at batch 1. The rest goes to kernel launch gaps, attention, small layers and sampling. Small models lose more, because fixed per-step costs are a bigger share.
 
-**Real example, why quantization speeds up decode.** A 4-bit model reads ~3.3× fewer bytes per step than BF16, so its ceiling is ~3.3× higher. The maths per token does not change much, but the walk to the pantry is shorter. This is why llama.cpp and Ollama default to 4-bit models on laptops. See [Quantization](quantization.md).
+**In real products: why quantization speeds up decode.** **Quantization** stores each weight in fewer bits (for example 4 instead of 16). A 4-bit model reads ~3.3× fewer bytes per step than BF16, so its ceiling is ~3.3× higher. The maths per token does not change much, but the walk to the pantry is shorter. This is why llama.cpp and Ollama default to 4-bit models on laptops. See [Quantization](quantization.md).
 
-**Real example, why an H200 beats an H100 at the same FLOPS.** The H200 has the same compute (~989 TFLOP/s BF16) as the H100 but 4.8 TB/s instead of 3.35 TB/s and 141 GB instead of 80 GB. For decode, that is ~1.4× more tokens/s per user and ~2× more room for KV cache. NVIDIA marketed it for inference for this reason.
+**In real products: why an H200 beats an H100 at the same FLOPS.** The H200 has the same compute (~989 TFLOP/s BF16) as the H100 but 4.8 TB/s instead of 3.35 TB/s and 141 GB instead of 80 GB. For decode, that is ~1.4× more tokens/s per user and ~2× more room for KV cache. NVIDIA marketed it for inference for this reason.
 
 > 🙋 **Question:** *"With batching, what is the ceiling for the whole server?"*
 >
@@ -347,7 +397,7 @@ for m in qwen2.5:1.5b llama3.2:3b llama3.2:3b-instruct-q8_0; do
 done
 ```
 
-Results on an M4 Pro (273 GB/s), measured for this page:
+Results on an M4 Pro (273 GB/s), measured for this lesson:
 
 | Model | Size on disk | Decode tokens/s | Ceiling 273 ÷ size | Share of ceiling | Effective GB/s (size × tokens/s) |
 |---|---|---|---|---|---|
@@ -357,6 +407,8 @@ Results on an M4 Pro (273 GB/s), measured for this page:
 
 **What to notice:**
 
+![Bigger book, slower walk: size × tokens/s stays about the same](../assets/boards/inference/inf-gpu-basics-mac-walk.png)
+
 * Size × tokens/s is roughly constant (~170-230 GB/s). That constant is your Mac's **effective memory bandwidth**. If decode were compute-bound, this product would not be constant.
 * The same 3B model is ~1.5× faster in 4-bit than in 8-bit. Fewer bytes per weight, fewer bytes per step.
 * The smallest model reaches the lowest share of its ceiling. Fixed per-step costs (kernel launches, sampling) matter more when each step is short.
@@ -365,7 +417,9 @@ Results on an M4 Pro (273 GB/s), measured for this page:
 
 ## Memory capacity planning
 
-Bandwidth sets speed. **Capacity** sets what fits. The full budget:
+**Picture it.** A fast corridor does not help if the shelf is too small for the recipe book and the notebooks. Before you rent a kitchen, check that everything fits on its shelf, with room to spare.
+
+**How it works.** Bandwidth sets speed. **Capacity** sets what fits. The full budget:
 
 ```
 GPU memory needed = weights + KV cache + activations + framework overhead
@@ -394,6 +448,8 @@ Planning rules that come from real incidents:
 
 ## The GPU comparison table
 
+**Picture it.** A rental list of kitchens. For each one, you read four numbers: shelf size (VRAM), corridor speed (bandwidth), chef speed (TFLOP/s) and rent. Each number answers a different question.
+
 Datasheet values, approx. TFLOP/s are **dense** (no sparsity). Prices are on-demand rental per GPU-hour on clouds such as RunPod, Lambda, Vast.ai and Modal, approx, **late 2026, check current**; spot and community prices are lower, big clouds are often higher.
 
 | GPU | VRAM | Bandwidth | BF16 TFLOP/s | FP8 TFLOP/s | Ridge (BF16) | Interconnect | Rent $/h (approx) | Good for |
@@ -419,13 +475,17 @@ How to read the table for a decision:
 * **What fits** follows the VRAM column; **$ per token** follows (tokens/s ÷ $/h) at your SLO.
 * A100s have no FP8 tensor cores. FP8 serving needs H100 or newer (or MI300X). This matters in [Quantization](quantization.md).
 
-**Real example, picking a GPU for local0's cloud fallback.** If local0 routes hard questions to a self-hosted 8B model in the cloud, an RTX 4090 or L4 is enough for a few users. A 4090 decodes an 8B BF16 model at up to ~63 tokens/s per user; an L4 at up to ~19. For a chat SLO of ≥ 20 tokens/s per user, the L4 fails at BF16 (ceiling ~19), is borderline with FP8 (ceiling ~37, ~19-32 real), and passes clearly with 4-bit (ceiling ~61). That one line of arithmetic saves you a day of trial and error.
+**In real products: picking a GPU for local0's cloud fallback.** If local0 routes hard questions to a self-hosted 8B model in the cloud, an RTX 4090 or L4 is enough for a few users. A 4090 decodes an 8B BF16 model at up to ~63 tokens/s per user; an L4 at up to ~19. For a chat SLO of ≥ 20 tokens/s per user, the L4 fails at BF16 (ceiling ~19), is borderline with FP8 (ceiling ~37, ~19-32 real), and passes clearly with 4-bit (ceiling ~61). That one line of arithmetic saves you a day of trial and error.
 
 ---
 
 ## NVLink vs PCIe
 
-When one model spans several GPUs (tensor parallelism), the GPUs must exchange partial results **in every layer of every step**. The link between them becomes part of the step time.
+**Picture it.** One dish is too big for one kitchen, so eight kitchens cook it together. After every step, they must swap their half-finished parts. A wide corridor (NVLink) makes the swap quick. A narrow road (PCIe) makes the cooks wait longer than they cook.
+
+![Eight kitchens, one dish: NVLink vs PCIe](../assets/boards/inference/inf-gpu-basics-links.png)
+
+**How it works.** When one model spans several GPUs (tensor parallelism), the GPUs must exchange partial results **in every layer of every step**. The link between them becomes part of the step time.
 
 | Link | Bandwidth per GPU (approx) | Where |
 |---|---|---|
@@ -435,7 +495,7 @@ When one model spans several GPUs (tensor parallelism), the GPUs must exchange p
 | NVLink 4 (H100/H200) | 900 GB/s total | H100/H200 SXM in an HGX board |
 | NVLink 5 (B200) | 1,800 GB/s total | B200, GB200 NVL72 racks |
 
-Worked example: Llama-3.1-70B with tensor parallelism on 8 GPUs. In each layer, the GPUs do two all-reduce operations (after attention and after the MLP) on the hidden state: 8,192 values × 2 bytes = 16 KB per token. For one prefill of 4,096 tokens:
+**The numbers.** Worked example: Llama-3.1-70B with tensor parallelism on 8 GPUs. In each layer, the GPUs do two all-reduce operations (after attention and after the MLP) on the hidden state: 8,192 values × 2 bytes = 16 KB per token. In an all-reduce, every GPU adds up the partial results of all GPUs. For one prefill of 4,096 tokens:
 
 ```
 data per all-reduce = 16 KB × 4,096 tokens ≈ 67 MB
@@ -453,7 +513,9 @@ At ~450 GB/s per direction (NVLink 4), that is ~24 ms. At ~32 GB/s (PCIe Gen4), 
 
 ## nvidia-smi and how to read it
 
-`nvidia-smi` is the first command you run on any NVIDIA machine. An example (trimmed) from an L4 that is serving a model with vLLM:
+**Picture it.** The kitchen has a status board on the wall. It says how full the shelf is and whether any cook is working. It does not say how hard they work. A cook who waits for the walk counts as "busy" too.
+
+**How it works.** `nvidia-smi` is the first command you run on any NVIDIA machine. An example (trimmed) from an L4 that is serving a model with vLLM:
 
 ```
 +-----------------------------------------------------------------------------------------+
@@ -516,6 +578,47 @@ vllm bench serve --model Qwen/Qwen2.5-1.5B-Instruct --dataset-name random --rand
 * `memory.used` jumps to ~90% of VRAM when the server starts, before any request. That is the KV cache pool reservation.
 * `utilization.gpu` is high in **both** runs, but the output throughput (in the bench summary) is many times higher at concurrency 64. Utilisation % does not measure efficiency.
 * `power.draw` is usually higher in the concurrency-64 run. The tensor cores do more work per second when the batch is big, which is the roofline in watts.
+
+---
+
+## How the story ends
+
+You go back to the CTO with one line of arithmetic. Decode at batch 1 is memory-bound, so its ceiling is `bandwidth ÷ bytes read per step`:
+
+```
+A100 80GB: 2,039 GB/s ÷ 16 GB ≈ 127 tokens/s per user
+H100 SXM:  3,350 GB/s ÷ 16 GB ≈ 209 tokens/s per user   → 1.6×, the bandwidth ratio, not the 3.2× FLOPS ratio
+```
+
+The extra FLOPS were not wasted: prefill (reading long prompts) is compute-bound, so it got faster, and so do big batches. But single-user typing follows the pantry walk.
+
+So you give the CTO three levers that do follow the physics:
+
+1. **Carry a lighter book.** A 4-bit model reads ~3.3× fewer bytes per step, so its ceiling is ~3.3× higher (~684 tokens/s for Llama-3.1-8B on an H100). Quality is the trade-off ([Lesson 8](quantization.md)).
+2. **Use a faster corridor.** An H200 has the same compute as an H100 but 4.8 TB/s instead of 3.35 TB/s: ~1.4× more tokens/s per user.
+3. **Serve many guests per walk.** On the H100, going from 1 to 64 users keeps the step at ~4.8 ms for the weights, but makes 64 tokens per step instead of 1. That is why batching is the biggest lever on cost.
+
+Then the CTO asks the next question: "Which GPU do we rent for our first real benchmark?" The model is Qwen2.5-1.5B (~3.1 GB in BF16), so it fits on any of them. You do not pick by FLOPS. You pick by bandwidth and price:
+
+![Which GPU for the first benchmark?](../assets/boards/inference/inf-gpu-basics-gpu-pick.png)
+
+Your choice: an **RTX 4090** (decode ceiling ~327 tokens/s at ~$0.30-0.70/h) or an **L4** (~97 tokens/s at ~$0.40-0.80/h, where the slow decode makes the knee easy to see). The H100 is overkill for a 1.5B model. In the next lesson, you rent it and measure.
+
+---
+
+## 🛠️ Build it
+
+Add to your Part 1 project repo (the benchmark repo of [Lesson 4](first-benchmark.md)):
+
+1. `tools/roofline.py` and `tools/matmul_roofline.py` from this lesson.
+2. `docs/hardware.md` with this table, filled for your Mac and every GPU you rent:
+
+| Machine | Datasheet bandwidth | Measured GB/s (matmul, 1 token) | Datasheet TFLOP/s | Measured TFLOP/s (4,096 tokens) | Ridge (measured) | Decode ceiling for my model | Measured decode tokens/s (batch 1) |
+|---|---|---|---|---|---|---|---|
+| M4 Pro 24 GB | 273 GB/s | ~232 | — | ~7.6 (FP16) | ~28 | qwen2.5:1.5b: ~277 | 168 |
+| (rented GPU) | | | | | | | |
+
+3. One chart for the blog: the roofline of your rented GPU with your **measured** points from `matmul_roofline.py` (tokens 1 to 4,096) on top of the datasheet lines. "Every claim needs a chart": this is the chart for "decode is bandwidth-bound".
 
 ---
 
@@ -589,28 +692,12 @@ A strong signal: you **compute the ridge point in your head** and use it. "On an
 
 ---
 
-## 📏 Deliverable / write the number down
-
-Add to your Week 1-2 benchmark repo:
-
-1. `tools/roofline.py` and `tools/matmul_roofline.py` from this page.
-2. `docs/hardware.md` with this table, filled for your Mac and every GPU you rent:
-
-| Machine | Datasheet bandwidth | Measured GB/s (matmul, 1 token) | Datasheet TFLOP/s | Measured TFLOP/s (4,096 tokens) | Ridge (measured) | Decode ceiling for my model | Measured decode tokens/s (batch 1) |
-|---|---|---|---|---|---|---|---|
-| M4 Pro 24 GB | 273 GB/s | ~232 | — | ~7.6 (FP16) | ~28 | qwen2.5:1.5b: ~277 | 168 |
-| (rented GPU) | | | | | | | |
-
-3. One chart for the blog: the roofline of your rented GPU with your **measured** points from `matmul_roofline.py` (tokens 1 to 4,096) on top of the datasheet lines. "Every claim needs a chart": this is the chart for "decode is bandwidth-bound".
-
----
-
 ## 📚 Go deeper
 
 * **Roofline:** Williams, Waterman and Patterson, "Roofline: An Insightful Visual Performance Model for Multicore Architectures", Communications of the ACM, 2009.
 * **FlashAttention:** Dao et al., "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness", 2022. Section 2 has the clearest description of SRAM vs HBM for ML people. [arXiv:2205.14135](https://arxiv.org/abs/2205.14135)
 * **"Making Deep Learning Go Brrrr From First Principles"**, Horace He (blog, 2022): compute-bound vs memory-bound vs overhead-bound, with simple examples.
-* **"Transformer Inference Arithmetic"**, kipply (blog, 2022): the arithmetic on this page, done for big models and multiple GPUs.
+* **"Transformer Inference Arithmetic"**, kipply (blog, 2022): the arithmetic in this lesson, done for big models and multiple GPUs.
 * **"How to Scale Your Model"**, Google DeepMind (online book, 2025): rooflines for TPUs and GPUs, and the maths of parallelism.
 * **NVIDIA H100 Tensor Core GPU Architecture whitepaper** (2022): SM counts, cache sizes, NVLink. Also the H200 and B200 datasheets for current numbers.
-* Next page: [Lab: Your First Benchmark](first-benchmark.md), where you measure these effects on a real server.
+* Next lesson: [Lesson 4: Lab: Your First Benchmark](first-benchmark.md), where you measure these effects on a real server.

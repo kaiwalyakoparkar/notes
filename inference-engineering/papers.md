@@ -1,8 +1,39 @@
-# The Six Papers
+# Lesson 17: The Six Papers
 
-> **Back to:** Every earlier page in this section uses ideas from these papers: [vLLM Deep Dive](vllm.md) (PagedAttention, continuous batching), [kernels.md](kernels.md) (FlashAttention), [Speculative Decoding](speculative-decoding.md), [Multi-GPU & Disaggregation](parallelism.md) (DistServe), [SGLang, llama.cpp & Local](sglang-and-local.md) (RadixAttention). [PyTorch, CUDA & Triton Basics](gpu-programming.md) gives you the GPU vocabulary the papers assume.
+**Part 5: Going deeper** · about 10-12 hours (six papers × 90 minutes, plus the small simulations) · [previous lesson](tensorrt-and-distributed.md) · [next lesson](economics.md)
 
-**Month 3** · approx 10-12 hours (six papers × 90 minutes, plus the small simulations) · after this page you can:
+> **Back to:** Every earlier lesson in this section uses ideas from these papers: [vLLM Deep Dive](vllm.md) (PagedAttention, continuous batching), [kernels.md](kernels.md) (FlashAttention), [Speculative Decoding](speculative-decoding.md), [Multi-GPU & Disaggregation](parallelism.md) (DistServe), [SGLang, llama.cpp & Local](sglang-and-local.md) (RadixAttention). [PyTorch, CUDA & Triton Basics](gpu-programming.md) gives you the GPU vocabulary the papers assume.
+
+## The story
+
+The model-lab interview from [Lesson 15](gpu-programming.md) went well. The next round is a "paper round". The recruiter writes: *"Pick any two of PagedAttention, Orca, FlashAttention, speculative decoding, DistServe and SGLang. Be ready to go deep."*
+
+At first this sounds like homework. Then you look at the list again. Every paper on it describes a problem you already met at Kettle. Remember the KV notebooks that reserved a full shelf for every guest in [Lesson 5](vllm.md)? That is PagedAttention. The long reply that held the whole batch hostage? Orca. The walks to the pantry for the N × N score table in [Lesson 10](kernels.md)? FlashAttention. The idle chef in decode in [Lesson 9](speculative-decoding.md)? Speculative decoding. Long prompts that made streaming text stutter in [Lesson 13](parallelism.md)? DistServe. The same agent prefix cooked again every turn in [Lesson 6](sglang-and-local.md)? SGLang.
+
+So you read the six papers as the history of the problems you solved. For each one you use the same 90-minute method, and you come out with the problem, the mechanism, one number, and its limits.
+
+![Every Kettle problem already has a famous paper](../assets/boards/inference/inf-papers-story.png)
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Systems paper | a research paper that measures a bottleneck on real hardware and removes it | an inspector's report: "here is why the kitchen is slow, here is the fix" |
+| Baseline | the older system the paper compares itself against | the old knife in a knife test |
+| Headline number | the one result the paper puts in its abstract (for example "2-4×") | the number on the poster |
+| Virtual memory / paging | splitting memory into small fixed pages and keeping a map of where each page lives | notebook pages handed out one at a time, with an index |
+| Block table | the map from a request's pages to their real places in GPU memory | the index card at the front of each notebook |
+| Iteration-level scheduling | choosing the batch again at every token step | a waiter who re-checks free seats after every course |
+| SRAM | the small, very fast memory inside each GPU core group (shared memory) | the counter next to the stove |
+| Online softmax | computing softmax chunk by chunk with a running max and sum | adding up a long bill page by page, not all at once |
+| Rejection sampling | accept a guessed token with a rule that keeps the big model's exact odds | the head chef tastes the junior's dish and keeps it only by a fair rule |
+| Acceptance rate (α) | the share of draft tokens the big model accepts | how often the junior's guess is good enough |
+| Goodput | requests per second that meet both latency targets | plates that reach the table while still hot |
+| Disaggregation | running prefill and decode on separate GPUs | separate prep kitchen and line kitchen |
+| Radix tree | a tree where shared beginnings of token sequences are stored once | one shared trunk of "starter" notebook pages, many branches |
+| Finite state machine (FSM) | a small map of which characters are allowed next, used to force valid JSON | a stencil that only lets the pen draw allowed letters |
+
+## What you will be able to do
 
 - Read a systems paper in 90 minutes and come out with the problem, the mechanism, the headline number and its limits.
 - Explain each of the six papers on a whiteboard in 3 minutes, with one board and one number.
@@ -12,6 +43,8 @@
 ---
 
 ## Why these six
+
+**Picture it.** Each paper is one fix for one kind of waste in the kitchen. Read together, they describe one well-run kitchen.
 
 These six papers explain most of what a modern serving engine does. Together they answer one question from six sides: **how do you keep an expensive GPU busy with useful work while users wait?**
 
@@ -27,13 +60,15 @@ These six papers explain most of what a modern serving engine does. Together the
 
 Kitchen version: Orca lets new orders join the line the moment a cook is free. PagedAttention gives each guest notebook pages one at a time, not a whole shelf. FlashAttention stops cooks from walking to the pantry for every step. Speculative decoding lets a junior cook guess the next few steps while the head chef approves them in one glance. SGLang keeps notebooks of popular starters so nobody writes them twice. DistServe gives prep cooks and line cooks separate kitchens.
 
-All headline numbers on this page come from the papers themselves. They were measured on the hardware and baselines of their time. Treat them as "how big the idea was then", not as what you get today.
+All headline numbers in this lesson come from the papers themselves. They were measured on the hardware and baselines of their time. Treat them as "how big the idea was then", not as what you get today.
 
 ---
 
 ## How to read a systems paper in 90 minutes
 
 ![Read a systems paper in 90 minutes](../assets/boards/inference/inf-papers-method.png)
+
+**Picture it.** You do not read a cookbook from page 1 to page 300. You look at the photos, read the one recipe you need, and test it once. A systems paper is the same: figures first, one mechanism, one number you check yourself.
 
 Systems papers have a fixed shape: a bottleneck measured on real hardware, one mechanism that removes it, and an evaluation against a baseline. Use that shape to read fast.
 
@@ -49,6 +84,8 @@ Rules that save time:
 
 - **Skip proofs, appendices and related work on the first read.** Come back to related work only if you need "how is this different from X?".
 - **Read figures before text.** In systems papers the figures carry the argument. The text explains the figures.
+![Before you trust a headline number](../assets/boards/inference/inf-papers-traps.png)
+
 - **Check the baseline.** A 30× speed-up against a weak baseline means less than 1.5× against a strong one. Ask: was the baseline tuned? Same hardware? Same batch size?
 - **Check the metric.** Throughput at what latency? p50 or p99? Tokens/s of what (input, output, total)? Many papers report "at the same latency" for a reason.
 - **Connect it to code.** Search the vLLM or SGLang repository for the mechanism name (`block_table`, `RadixCache`, `spec_decode`). Reading 50 lines of the real implementation fixes the idea in memory better than a second read of the paper.
@@ -61,6 +98,8 @@ This is a systems version of S. Keshav's classic "three-pass" method (*How to Re
 
 **Paper:** *Efficient Memory Management for Large Language Model Serving with PagedAttention*, Kwon et al., SOSP 2023 (UC Berkeley). arXiv 2309.06180.
 
+**Picture it.** Kettle met this in [Lesson 5](vllm.md). Old servers gave every guest a full shelf of notebook pages, sized for the longest possible meal. Most guests used a few pages, so most shelves were empty but still reserved. PagedAttention hands out one page at a time and keeps an index card of where each page is.
+
 ### The problem
 
 To batch many requests, a server must hold every request's KV cache in GPU memory at once. Earlier systems stored each request's KV cache in one **contiguous** block, sized for the **maximum** possible length, because they did not know in advance how long the output would be. Most of that space was never used. Some was lost between blocks (fragmentation). The paper measured that in existing systems only **20.4%-38.2%** of KV cache memory held real token states. Less useful memory meant smaller batches, and smaller batches meant low throughput, because decode is memory-bound and batching is the main way to share each weight read.
@@ -69,7 +108,7 @@ To batch many requests, a server must hold every request's KV cache in GPU memor
 
 ![PagedAttention](../assets/boards/inference/inf-papers-paged.png)
 
-Borrow **virtual memory** from operating systems. Split the KV cache into fixed-size **blocks** (pages), for example 16 tokens each. A request gets a new block only when its current block is full. A **block table** maps each request's logical blocks to physical blocks anywhere in GPU memory. The attention kernel (PagedAttention) reads keys and values through the block table.
+**How it works.** Borrow **virtual memory** from operating systems. Split the KV cache into fixed-size **blocks** (pages), for example 16 tokens each. A request gets a new block only when its current block is full. A **block table** maps each request's logical blocks to physical blocks anywhere in GPU memory. The attention kernel (PagedAttention) reads keys and values through the block table.
 
 Consequences:
 
@@ -79,11 +118,11 @@ Consequences:
 
 ### Headline result (from the paper)
 
-vLLM improves throughput of popular LLMs by **2-4×** at the same level of latency, compared with FasterTransformer and Orca. The gain is larger with longer sequences, larger models and more complex decoding (parallel sampling, beam search).
+**The numbers.** vLLM improves throughput of popular LLMs by **2-4×** at the same level of latency, compared with FasterTransformer and Orca. The gain is larger with longer sequences, larger models and more complex decoding (parallel sampling, beam search).
 
 ### What changed in industry
 
-vLLM became the default open-source serving engine. Every major engine now has a paged KV cache: SGLang, TensorRT-LLM ("paged KV cache"), Hugging Face TGI. "KV cache blocks", "block size 16" and "preemption" became standard vocabulary. The KV cache moved from "a tensor per request" to "a memory pool with an allocator", which is the base for prefix caching, KV offload to CPU, and KV transfer between machines in disaggregated serving.
+**In real products.** vLLM became the default open-source serving engine. Every major engine now has a paged KV cache: SGLang, TensorRT-LLM ("paged KV cache"), Hugging Face TGI. "KV cache blocks", "block size 16" and "preemption" became standard vocabulary. The KV cache moved from "a tensor per request" to "a memory pool with an allocator", which is the base for prefix caching, KV offload to CPU, and KV transfer between machines in disaggregated serving.
 
 > 🙋 **Question:** *"Why 16 tokens per block? Why not 1, or 1,000?"*
 >
@@ -151,6 +190,8 @@ paged, 16-token blocks : 170,352 slots -> 99.1% useful
 
 **Paper:** *Orca: A Distributed Serving System for Transformer-Based Generative Models*, Yu et al., OSDI 2022 (Seoul National University and FriendliAI). https://www.usenix.org/conference/osdi22/presentation/yu
 
+**Picture it.** Kettle met this in [Lesson 5](vllm.md) too. An old restaurant seats 8 guests, and nobody new sits down until all 8 have finished dessert. One guest who orders 10 courses keeps 7 empty chairs blocked. Orca lets a guest leave after any course and a new guest sit down at once.
+
 ### The problem
 
 Earlier serving systems scheduled at the **request level**. They formed a batch, ran it until **every** request in it finished, then formed the next batch. Generation lengths vary a lot. A request that finished early kept its slot idle until the longest request in its batch finished. A new request that arrived waited for the whole batch, even if slots were idle. Both effects waste GPU time and add latency.
@@ -159,18 +200,18 @@ Earlier serving systems scheduled at the **request level**. They formed a batch,
 
 ![Orca](../assets/boards/inference/inf-papers-orca.png)
 
-Two ideas:
+**How it works.** Two ideas:
 
 1. **Iteration-level scheduling.** The scheduler decides the batch again at **every decode iteration** (one token step). A finished request leaves at once. A waiting request joins at the next iteration. Today this is called **continuous batching** (TensorRT-LLM calls it "in-flight batching").
 2. **Selective batching.** Requests in one iteration have different lengths, so their attention cannot be one simple batched matrix multiply. Orca batches the operations that do not care about length (the linear layers, which are most of the FLOPs) across all requests, and runs attention per request.
 
 ### Headline result (from the paper)
 
-On a GPT-3 175B model, Orca achieves **36.9×** throughput improvement at the same level of latency, compared with NVIDIA FasterTransformer.
+**The numbers.** On a GPT-3 175B model, Orca achieves **36.9×** throughput improvement at the same level of latency, compared with NVIDIA FasterTransformer.
 
 ### What changed in industry
 
-Continuous batching is now in every LLM serving engine: vLLM, SGLang, TensorRT-LLM, TGI, llama.cpp's server (with parallel slots), Ollama (`OLLAMA_NUM_PARALLEL`). "Static batching" is now only a teaching example. Orca did not solve memory: it still reserved KV cache space for the max length per request. PagedAttention solved that one year later. The two papers are the two halves of vLLM.
+**In real products.** Continuous batching is now in every LLM serving engine: vLLM, SGLang, TensorRT-LLM, TGI, llama.cpp's server (with parallel slots), Ollama (`OLLAMA_NUM_PARALLEL`). "Static batching" is now only a teaching example. Orca did not solve memory: it still reserved KV cache space for the max length per request. PagedAttention solved that one year later. The two papers are the two halves of vLLM.
 
 > 🙋 **Question:** *"Claude and ChatGPT stream tokens to many users at once. Is that Orca?"*
 >
@@ -246,6 +287,8 @@ speed-up                : 1.92x
 
 **Papers:** *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*, Dao, Fu, Ermon, Rudra, Ré, NeurIPS 2022 (arXiv 2205.14135). *FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning*, Dao, 2023 (arXiv 2307.08691).
 
+**Picture it.** Kettle met this in [Lesson 10](kernels.md). Standard attention writes a huge table of scores to the pantry (HBM), walks back to read it, writes again, and reads again. FlashAttention works on small tiles on the counter (SRAM) and never stores the big table at all.
+
 ### The problem
 
 Standard attention computes the full N × N score matrix S = QKᵀ, writes it to HBM, reads it back for softmax, writes the probabilities P to HBM, and reads them again to multiply by V. For long sequences this matrix is huge (N = 8,192 gives 67M entries per head), and the work is dominated by **HBM traffic**, not by FLOPs. Earlier "fast attention" papers reduced FLOPs with approximations, but they often did not get faster in wall-clock time, because FLOPs were not the bottleneck.
@@ -254,7 +297,7 @@ Standard attention computes the full N × N score matrix S = QKᵀ, writes it to
 
 ![FlashAttention](../assets/boards/inference/inf-papers-flash.png)
 
-Make attention **IO-aware**: count bytes moved between HBM and on-chip SRAM, not FLOPs.
+**How it works.** Make attention **IO-aware**: count bytes moved between HBM and on-chip SRAM, not FLOPs.
 
 1. **Tiling.** Split Q, K and V into blocks that fit in SRAM (shared memory). Load a Q block, then loop over K/V blocks. Compute scores for the tile on-chip. Never write the N × N matrix to HBM.
 2. **Online softmax.** Softmax needs the row max and the row sum, which normally need the whole row. Keep a running max and a running sum, and rescale the partial result when a new block raises the max. The result is **exact** attention, not an approximation.
@@ -264,12 +307,14 @@ FlashAttention-2 keeps the algorithm and fixes the GPU work split: fewer non-mat
 
 ### Headline results (from the papers)
 
+**The numbers.**
+
 - FlashAttention: **15%** end-to-end wall-clock speed-up on BERT-large (sequence length 512) compared with the MLPerf 1.1 training record, **3×** speed-up on GPT-2 (sequence length 1K), and **2.4×** on Long Range Arena (sequence length 1K-4K). It also enabled the first Transformers to beat chance on Path-X (16K) and Path-256 (64K).
 - FlashAttention-2: approx **2×** speed-up over FlashAttention, reaching **50-73%** of the theoretical maximum FLOPs/s on A100, and up to **225 TFLOPs/s** per A100 (72% model FLOPs utilisation) in end-to-end GPT-style training.
 
 ### What changed in industry
 
-FlashAttention became the default attention implementation almost everywhere: PyTorch's `scaled_dot_product_attention` includes a FlashAttention backend, and vLLM, SGLang and TensorRT-LLM use FlashAttention-style kernels (FlashAttention, FlashInfer, their own). Long context windows (128K, 1M tokens) became practical partly because attention memory became linear in N. FlashAttention-3 (2024) adds Hopper-specific features (asynchronous copies, FP8). The bigger lesson changed how people optimise: **count bytes first**. That is the roofline thinking in [GPU Basics](gpu-basics.md).
+**In real products.** FlashAttention became the default attention implementation almost everywhere: PyTorch's `scaled_dot_product_attention` includes a FlashAttention backend, and vLLM, SGLang and TensorRT-LLM use FlashAttention-style kernels (FlashAttention, FlashInfer, their own). Long context windows (128K, 1M tokens) became practical partly because attention memory became linear in N. FlashAttention-3 (2024) adds Hopper-specific features (asynchronous copies, FP8). The bigger lesson changed how people optimise: **count bytes first**. That is the roofline thinking in [GPU Basics](gpu-basics.md).
 
 For inference specifically: prefill benefits most (long N). Decode attention reads the whole KV cache for one new query, so it is a different shape; split-KV variants ("Flash-Decoding") and paged variants handle it.
 
@@ -345,6 +390,8 @@ scores held at once: full=4096, online=256  (16x less)
 
 **Papers:** *Fast Inference from Transformers via Speculative Decoding*, Leviathan, Kalman, Matias (Google), ICML 2023 (arXiv 2211.17192). *Accelerating Large Language Model Decoding with Speculative Sampling*, Chen, Borgeaud, Irving, Lespiau, Sifre, Jumper (DeepMind), 2023 (arXiv 2302.01318). Two teams found the same method at about the same time.
 
+**Picture it.** Kettle met this in [Lesson 9](speculative-decoding.md). The head chef (the big model) is slow to start each dish but can taste 5 dishes as fast as 1. A junior cook (the draft model) quickly guesses the next 5 steps. The head chef tastes them all at once and keeps the good ones by a fair rule, so the final meal is exactly what the head chef would have cooked.
+
 ### The problem
 
 Decode generates one token per forward pass of the big model. Each pass reads all the weights, so at small batch sizes the GPU is memory-bound and its compute is mostly idle. Verifying several tokens costs about the same as generating one, because a forward pass over k tokens reads the weights once (it looks like a tiny prefill). The question: can you use that idle compute to produce more than one token per pass, **without changing the output distribution**?
@@ -353,7 +400,7 @@ Decode generates one token per forward pass of the big model. Each pass reads al
 
 ![Speculative decoding](../assets/boards/inference/inf-papers-spec.png)
 
-1. A small, fast **draft** model generates γ (gamma) tokens, one by one (cheap).
+**How it works.** 1. A small, fast **draft** model generates γ (gamma) tokens, one by one (cheap).
 2. The big **target** model scores all γ positions in **one** forward pass.
 3. Go left to right. Accept draft token x with probability min(1, p(x) / q(x)), where p is the target's probability and q is the draft's. At the first rejection, sample a replacement from the normalised distribution max(0, p − q), and stop.
 4. If all γ are accepted, the target pass also gives one extra token for free.
@@ -364,12 +411,14 @@ The acceptance rate α (the chance a draft token is accepted) decides everything
 
 ### Headline results (from the papers)
 
+**The numbers.**
+
 - Leviathan et al.: **2×-3×** acceleration on T5-XXL compared with the standard T5X implementation, **with identical outputs**.
 - Chen et al.: **2-2.5×** decoding speed-up on Chinchilla 70B in a distributed setup (with a 4B-parameter draft model), without changing sample quality or the model.
 
 ### What changed in industry
 
-Speculative decoding is now a standard serving feature: vLLM (`--speculative-config`), SGLang, TensorRT-LLM (EAGLE-3, MTP, n-gram, draft-target), llama.cpp. The draft became cheaper and better over time:
+**In real products.** Speculative decoding is now a standard serving feature: vLLM (`--speculative-config`), SGLang, TensorRT-LLM (EAGLE-3, MTP, n-gram, draft-target), llama.cpp. The draft became cheaper and better over time:
 
 - **n-gram / prompt lookup:** the draft is a copy of text already in the prompt. Free, and very good for code editing and RAG answers that quote the context.
 - **Medusa** and **EAGLE** (1, 2, 3): small extra heads or a tiny layer on top of the target model's hidden states, trained to predict the next few tokens. Higher acceptance than a separate small model.
@@ -440,6 +489,8 @@ alpha gamma  tokens/pass  speed-up(c=0.05)  speed-up(c=0.2)
 
 **Paper:** *DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving*, Zhong et al., OSDI 2024 (Peking University and UC San Diego). arXiv 2401.09670.
 
+**Picture it.** Kettle met this in [Lesson 13](parallelism.md). In one shared kitchen, a huge prep job (a long prompt) blocks the line cooks who plate small dishes (decode), so every guest's next bite is late. DistServe gives prep and plating separate kitchens, and counts only the plates that arrive hot (goodput).
+
 ### The problem
 
 Prefill and decode are very different work. Prefill is compute-bound and decides **TTFT**. Decode is memory-bound and decides **TPOT**. When both run on the same GPUs (colocated, with continuous batching), they interfere: a long prefill in the batch makes every running decode wait, so TPOT spikes; prioritising decode makes new requests wait, so TTFT grows. Colocation also forces both phases to use the **same parallelism and the same GPU count**, even though prefill might want more tensor parallelism and decode might want more replicas. Systems optimised **throughput**, but users only care about requests that meet their latency targets.
@@ -448,17 +499,17 @@ Prefill and decode are very different work. Prefill is compute-bound and decides
 
 ![DistServe](../assets/boards/inference/inf-papers-distserve.png)
 
-1. **Disaggregate.** Run prefill on one set of GPUs and decode on another. After prefill, send the request's KV cache to a decode GPU. No more interference.
+**How it works.** 1. **Disaggregate.** Run prefill on one set of GPUs and decode on another. After prefill, send the request's KV cache to a decode GPU. No more interference.
 2. **Optimise goodput.** Define **goodput** as the maximum request rate per GPU at which a target share of requests (for example 90%) meets both the TTFT SLO and the TPOT SLO. Throughput counts every finished request; goodput counts only the ones that met the SLO.
 3. **Choose resources and parallelism per phase**, with a search algorithm that also considers cluster bandwidth when it places prefill and decode instances (so the KV transfer runs over fast links).
 
 ### Headline result (from the paper)
 
-Compared with state-of-the-art systems, DistServe can serve **7.4×** more requests or meet a **12.6×** tighter SLO, while keeping more than **90%** of requests within latency constraints.
+**The numbers.** Compared with state-of-the-art systems, DistServe can serve **7.4×** more requests or meet a **12.6×** tighter SLO, while keeping more than **90%** of requests within latency constraints.
 
 ### What changed in industry
 
-Disaggregated serving became a mainstream architecture for large deployments within about a year: NVIDIA Dynamo, llm-d, SGLang and vLLM prefill/decode modes, TensorRT-LLM disaggregated serving, Kimi's Mooncake, and DeepSeek's published inference system (separate prefill and decode units). Related papers from the same period: Splitwise (Microsoft) and Mooncake. The word **goodput** became standard in serving benchmarks and SLO dashboards (see [Latency & Cost Metrics](metrics.md) and [Observability](observability.md)).
+**In real products.** Disaggregated serving became a mainstream architecture for large deployments within about a year: NVIDIA Dynamo, llm-d, SGLang and vLLM prefill/decode modes, TensorRT-LLM disaggregated serving, Kimi's Mooncake, and DeepSeek's published inference system (separate prefill and decode units). Related papers from the same period: Splitwise (Microsoft) and Mooncake. The word **goodput** became standard in serving benchmarks and SLO dashboards (see [Latency & Cost Metrics](metrics.md) and [Observability](observability.md)).
 
 It is not always the right choice. Disaggregation adds KV transfer cost, more moving parts and pool-sizing decisions. For small deployments or short prompts, **chunked prefill** (Sarathi-Serve, OSDI 2024) on colocated GPUs reduces interference with much less complexity.
 
@@ -516,6 +567,8 @@ Expected shape: throughput keeps rising with request rate until the GPU saturate
 
 **Paper:** *SGLang: Efficient Execution of Structured Language Model Programs*, Zheng et al., NeurIPS 2024 (Stanford, UC Berkeley and others; LMSYS). arXiv 2312.07104.
 
+**Picture it.** Kettle met this in [Lesson 6](sglang-and-local.md). Every Kettle Agent request starts with the same long system prompt and tool list. Old engines threw the notebook pages away after each request and wrote the same starter pages again. SGLang keeps the shared starter pages as the trunk of a tree, and each conversation is a branch.
+
 ### The problem
 
 Real LLM applications are **programs**, not single calls: an agent loop with tools, few-shot prompts with a shared example set, tree-of-thought branching, multi-turn chat, JSON-constrained output. These programs send many requests that **share long prefixes** (the same system prompt, the same few-shot examples, the same conversation history). Serving engines threw away each request's KV cache when it finished, so the next request recomputed the shared prefix. Constrained decoding (for example "valid JSON only") was also slow, because the engine checked the grammar one token at a time even where the next characters were fully determined.
@@ -524,17 +577,17 @@ Real LLM applications are **programs**, not single calls: an agent loop with too
 
 ![SGLang RadixAttention](../assets/boards/inference/inf-papers-sglang.png)
 
-1. **RadixAttention.** Keep KV caches of finished requests in GPU memory, organised as a **radix tree** keyed by token sequences. A new request walks the tree, reuses the longest cached prefix, and prefills only the rest. Evict least-recently-used **leaves** first when memory is full. Schedule waiting requests with **cache-aware** ordering (longest shared prefix first) to raise the hit rate.
+**How it works.** 1. **RadixAttention.** Keep KV caches of finished requests in GPU memory, organised as a **radix tree** keyed by token sequences. A new request walks the tree, reuses the longest cached prefix, and prefills only the rest. Evict least-recently-used **leaves** first when memory is full. Schedule waiting requests with **cache-aware** ordering (longest shared prefix first) to raise the hit rate.
 2. **Compressed finite state machine** for constrained decoding. When the grammar allows only one continuation (for example `{"name": "`), decode several tokens in one step instead of one by one.
 3. **A frontend language** (Python-embedded primitives such as `gen`, `select`, `fork`) that exposes the program structure, so the runtime can find sharing and parallelism. Also API speculative execution for calls to closed models.
 
 ### Headline result (from the paper)
 
-SGLang achieves up to **6.4×** higher throughput than state-of-the-art inference systems across workloads such as agent control, logical reasoning, few-shot learning benchmarks, JSON decoding, retrieval-augmented generation and multi-turn chat.
+**The numbers.** SGLang achieves up to **6.4×** higher throughput than state-of-the-art inference systems across workloads such as agent control, logical reasoning, few-shot learning benchmarks, JSON decoding, retrieval-augmented generation and multi-turn chat.
 
 ### What changed in industry
 
-Prefix caching became a default expectation, especially for agents. vLLM added Automatic Prefix Caching (hash-based on KV blocks, a different data structure for the same goal). TensorRT-LLM has KV block reuse. API providers sell the same idea as **prompt caching** with large discounts on cached input tokens (see [Agent Inference Economics](economics.md)). Cache-aware routing across replicas (the [gateway](gateway.md) topic) is the cluster-level version of RadixAttention's cache-aware scheduling. SGLang itself grew into one of the two leading open serving engines and is widely used for large MoE models.
+**In real products.** Prefix caching became a default expectation, especially for agents. vLLM added Automatic Prefix Caching (hash-based on KV blocks, a different data structure for the same goal). TensorRT-LLM has KV block reuse. API providers sell the same idea as **prompt caching** with large discounts on cached input tokens (see [Agent Inference Economics](economics.md)). Cache-aware routing across replicas (the [gateway](gateway.md) topic) is the cluster-level version of RadixAttention's cache-aware scheduling. SGLang itself grew into one of the two leading open serving engines and is widely used for large MoE models.
 
 ### Skim vs read closely
 
@@ -600,6 +653,10 @@ saved                           : 92.9%
 
 ## How the six fit together
 
+**Picture it.** Follow one Kettle Agent request from the door to the last token. Each paper owns one step.
+
+![One request, six papers](../assets/boards/inference/inf-papers-pipeline.png)
+
 ```text
                  the request arrives
                         |
@@ -619,6 +676,53 @@ saved                           : 92.9%
 ```
 
 If you can tell this story on a whiteboard, with one number per box, you have the core of every inference-engine interview.
+
+---
+
+## How the story ends
+
+In the paper round you pick PagedAttention and DistServe, because you met both problems at Kettle.
+
+For PagedAttention you start with their measurement: only 20.4%-38.2% of KV cache memory held real tokens in older systems. Then your own simulation: max-length reservation was 41.2% useful, 16-token pages were 99.1% useful, so the same GPU holds approx 2.4 times more requests. The mechanism fits on one board: blocks, a block table, copy-on-write for shared prompts. The headline is 2-4× throughput at the same latency. The limit: an indirect lookup in the attention kernel, which is small next to the batch-size gain.
+
+For DistServe you define goodput with both SLOs, and you show the curve from your own `vllm bench serve --goodput ttft:1000 tpot:50` run: throughput keeps rising, goodput peaks and falls. The headline is 7.4× more requests or a 12.6× tighter SLO. The limit: KV transfer (approx 655 MB for a 2,000-token prompt on Llama-3.1-70B), so for small fleets chunked prefill is the simpler fix.
+
+The interviewer asks one follow-up per paper: "why 16-token blocks?" and "when would you not disaggregate?". Both answers are in the "3 questions" of this lesson. You pass the round.
+
+---
+
+## 🛠️ Build it
+
+Create `papers/` in your notes repo, one file per paper, same template every time:
+
+```text
+papers/
+  01-pagedattention.md
+  02-orca.md
+  03-flashattention.md
+  04-speculative-decoding.md
+  05-distserve.md
+  06-sglang.md
+  sims/                      # the five scripts from this page, with your outputs
+  boards/                    # your own one-board drawing per paper (photo or Excalidraw)
+```
+
+Template for each file:
+
+```markdown
+# <Paper title> (<venue, year>)
+Problem (1 sentence):
+Idea (1 sentence):
+Motivating measurement (their number):   ... my re-derivation: ...
+Mechanism (5 bullets):
+Headline result (their number, their baseline, their hardware):
+Limitation / when it does not help:
+Where it lives in code: vllm/... or sglang/... (file + function)
+My 3 questions and my answers:
+How I would explain it in 3 minutes (script):
+```
+
+The two deep blogs from the Part 5 project in [Lesson 18: Agent Inference Economics](economics.md) get stronger if each blog cites two of these papers with the exact numbers.
 
 ---
 
@@ -677,41 +781,6 @@ Interviewers rarely ask "summarise the paper". They use papers in three ways:
 3. **As a lineage check.** "What came after FlashAttention-2?" (FA3, FlashInfer, Flash-Decoding). "What fixed Orca's memory problem?" (PagedAttention). "What is the colocated alternative to DistServe?" (chunked prefill, Sarathi-Serve). Knowing the chain shows you follow the field.
 
 Answer shape that works: **problem (with their measurement) → mechanism (one board) → headline number → limitation → where it is in vLLM/SGLang today.** Keep it under 3 minutes, then let them dig.
-
----
-
-## 📏 Deliverable / write the number down
-
-Create `papers/` in your notes repo, one file per paper, same template every time:
-
-```text
-papers/
-  01-pagedattention.md
-  02-orca.md
-  03-flashattention.md
-  04-speculative-decoding.md
-  05-distserve.md
-  06-sglang.md
-  sims/                      # the five scripts from this page, with your outputs
-  boards/                    # your own one-board drawing per paper (photo or Excalidraw)
-```
-
-Template for each file:
-
-```markdown
-# <Paper title> (<venue, year>)
-Problem (1 sentence):
-Idea (1 sentence):
-Motivating measurement (their number):   ... my re-derivation: ...
-Mechanism (5 bullets):
-Headline result (their number, their baseline, their hardware):
-Limitation / when it does not help:
-Where it lives in code: vllm/... or sglang/... (file + function)
-My 3 questions and my answers:
-How I would explain it in 3 minutes (script):
-```
-
-The Month 3 deliverable "2 deep blogs" ([economics.md](economics.md)) gets stronger if each blog cites two of these papers with the exact numbers.
 
 ---
 

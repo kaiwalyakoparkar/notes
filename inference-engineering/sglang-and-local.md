@@ -1,8 +1,48 @@
-# SGLang, llama.cpp & Local
+# Lesson 6: SGLang, llama.cpp & Local
 
-> **Back to:** [vLLM Deep Dive](vllm.md) explained paged KV cache, continuous batching and prefix caching by block hash. [KV Cache Math](kv-cache.md) and [GPU Basics & the Roofline](gpu-basics.md) gave you bytes per token and "decode speed ≈ bandwidth / bytes read". [Hands-on: Local LLM Lab](../ai-engineering/hands-on-local.md) ran Ollama on your Mac. This page adds a second data-center engine (SGLang) and opens the local stack (llama.cpp, GGUF, Ollama, MLX).
+**Part 2: Serving engines** · about 7 hours (3.5 h reading, 3.5 h labs: half on your Mac, half on a rented GPU) · [previous lesson](vllm.md) · [next lesson](agent-workloads.md)
 
-**Week 3-4** · about 7 hours (3.5 h reading, 3.5 h labs: half on your Mac, half on a rented GPU) · After this page you can:
+> **Where you are:** [vLLM Deep Dive](vllm.md) explained paged KV cache, continuous batching and prefix caching by block hash. [KV Cache Math](kv-cache.md) and [GPU Basics & the Roofline](gpu-basics.md) gave you bytes per token and "decode speed ≈ bandwidth / bytes read". [Hands-on: Local LLM Lab](../ai-engineering/hands-on-local.md) ran Ollama on your Mac. This lesson adds a second data-center engine (SGLang) and opens the local stack (llama.cpp, GGUF, Ollama, MLX).
+
+---
+
+## The story
+
+Kettle Help now runs well on vLLM ([Lesson 5](vllm.md)). Then two new asks arrive on the same day.
+
+The first ask comes from the Kettle Agent team. The agent calls tools by writing JSON, for example `{"tool": "run_tests", "args": {...}}`. Sometimes the model writes "Sure! Here is the JSON:" first, or forgets a closing brace. The parser fails, the agent retries the whole call, and the user watches the agent stall. The team asks: "Can tool calls be valid JSON every time, not most of the time?"
+
+The second ask comes from a customer who cares about privacy. They want Kettle to run on their employees' laptops, with no prompt sent to any cloud. Only for questions that are too hard or too long may Kettle use a cloud model, and only where the customer allows it.
+
+![Two new asks: valid JSON every time, and Kettle on a laptop](../assets/boards/inference/inf-sglang-and-local-story.png)
+
+In this lesson you meet SGLang, a second data-center engine with a tree-shaped prefix cache and fast structured output. Then you open the local world: llama.cpp, GGUF files, Ollama, MLX and Mac unified memory. You will see that the laptop ask has the same shape as your own local0 project.
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| **SGLang** | An open-source serving engine, like vLLM, built for shared prompts and structured output | A second restaurant kitchen with a different filing system |
+| **Radix tree** | A tree where each branch holds a run of tokens. A path from the top spells the start of a prompt | A family tree of notebooks: shared first pages, then branches |
+| **RadixAttention** | SGLang's way to keep the KV cache of every prompt start in a radix tree, and reuse it | Many guests read from one shared trunk of pages |
+| **LRU eviction** | When memory is full, remove the item that nobody used for the longest time | Throw out the dustiest notebook first |
+| **Constrained decoding** | At each step, the engine allows only the tokens that keep the output in the right format | Writing through a stencil: the pen can only go where the holes are |
+| **Logit** | The raw score the model gives each possible next token, before it picks one | A score card for every word in the dictionary |
+| **Token mask** | A yes/no list over all tokens: which ones are legal next | Tape over the illegal words on the score card |
+| **State machine (FSM)** | A diagram of states and the allowed moves between them | A board game where each square lists the next legal squares |
+| **Jump-forward** | When only one path is legal, write all those tokens at once with no model call | The stencil has one long fixed word, so you trace it in one move |
+| **llama.cpp** | A C/C++ engine that runs models well on one machine: a laptop, a Mac, a CPU server | A good home kitchen |
+| **GGUF** | llama.cpp's file format: one file holds the weights, tokenizer and settings | A meal kit in one box |
+| **Quantization (`Q4_K_M`)** | Storing each weight in fewer bits, so the file is smaller and faster to read | Writing the recipe book in shorthand |
+| **Ollama / MLX** | Ollama: an easy wrapper with a model manager over a llama.cpp-style engine. MLX: Apple's own array library for Macs | A meal-kit service / the Mac's own kitchen tools |
+| **Unified memory** | On Apple silicon, the CPU and GPU share one big memory pool | One huge pantry, with a slower walk |
+| **HTTP 424** | The status code local0 returns to say "the local model should not answer this one" | A note to the gateway: "send this order to the big kitchen" |
+
+---
+
+## What you will be able to do
 
 * Explain RadixAttention (radix tree, LRU eviction of leaves, cache-aware scheduling) and compare it with vLLM's block hashing.
 * Explain how constrained decoding forces valid JSON, and why compressed state machines and xgrammar make it cheap.
@@ -13,9 +53,15 @@
 
 ---
 
-## Part A: SGLang
+## First half: SGLang
 
 ## 1. What SGLang is
+
+### Picture it
+
+vLLM and SGLang are two restaurant kitchens that cook the same food. They differ in how they file the notebooks. vLLM puts pages in numbered binders and finds shared pages by barcode. SGLang keeps one family tree of pages: the shared first pages sit on the trunk, and each guest's own pages grow on a branch. For Kettle Agent, where every turn starts with the same pages, that tree is a natural fit.
+
+### How it works
 
 SGLang is an open-source serving engine. It started at LMSYS (the group behind Chatbot Arena) and is now a large community project. The paper is *SGLang: Efficient Execution of Structured Language Model Programs* (Zheng et al., NeurIPS 2024). The paper reported up to 6.4x higher throughput than other systems of that time on workloads with much prefix sharing: agents, few-shot prompts, multi-turn chat, and JSON output.
 
@@ -34,9 +80,11 @@ It also has a small Python **frontend language** for programs that call the mode
 
 ## 2. RadixAttention: the KV cache as a tree
 
+### Picture it
+
 ![RadixAttention radix tree](../assets/boards/inference/inf-sglang-and-local-radix-tree.png)
 
-### The data structure
+### How it works: the data structure
 
 A **radix tree** (also called a compressed trie) is a tree where each edge holds a sequence of tokens. A path from the root to a node spells a prefix. Children of one node start with different tokens. Each edge also holds the KV cache of its tokens.
 
@@ -47,11 +95,11 @@ Here is what happens when a request arrives:
 3. It computes K and V only for the rest of the prompt (and later the output).
 4. When the request finishes, its new tokens stay in the tree as a new branch or leaf. If the match ended in the middle of an edge, SGLang splits that edge into two.
 
-Picture a team of 50 developers who use a coding agent against your server. Every request starts with the same 6,000-token system prompt and tool schemas (the green node in the board). Then each session has its own repo summary (one branch per session). Then each turn adds the conversation so far (leaves). The 6,000 shared tokens are stored **once**. With Qwen2.5-7B at 56 KiB per token, that is 328 MiB stored once instead of 50 x 328 MiB = 16 GiB.
+Picture a team of 50 developers at one customer who use Kettle Agent against your server. Every request starts with the same 6,000-token system prompt and tool schemas (the green node in the board). Then each session has its own repo summary (one branch per session). Then each turn adds the conversation so far (leaves). The 6,000 shared tokens are stored **once**. With Qwen2.5-7B at 56 KiB per token, that is 328 MiB stored once instead of 50 x 328 MiB = 16 GiB.
 
 ### Eviction: leaves first, LRU
 
-Each node has a reference count: the number of running requests that use it. A node in use is locked and cannot be evicted. When the engine needs memory, it evicts **leaves** with a reference count of zero, oldest first (LRU, least recently used). Evicting a leaf can turn its parent into a leaf, so the tree shrinks from the outside in. The shared root prefix stays the longest, because every new request touches it again.
+Each node has a reference count: the number of running requests that use it now. A node in use is locked and cannot be evicted. When the engine needs memory, it evicts **leaves** with a reference count of zero, oldest first (LRU, least recently used). Evicting a leaf can turn its parent into a leaf, so the tree shrinks from the outside in. The shared root prefix stays the longest, because every new request touches it again.
 
 Current SGLang also lets you choose other policies with `--radix-eviction-policy` (default `lru`; the docs list `lfu` and others). For CPU memory as an extra cache tier, see `--enable-hierarchical-cache` (HiCache).
 
@@ -73,6 +121,8 @@ Both engines solve the same problem. The designs differ:
 
 In practice both give very high hit rates on agent traffic. The real-world hit rate depends more on your prompt layout and your router than on the engine (see [Lab: Agent Workloads & Prefix Caching](agent-workloads.md)).
 
+### In real products
+
 > 🙋 **Question:** *"Character.ai said they reach a 95% cache hit rate. Is that RadixAttention?"*
 >
 > Not the same code, but the same idea. Their blog post *Optimizing AI Inference at Character.AI* (2024) describes how they keep the KV cache of chat history between turns, in host memory. They find it with a rolling hash of the prefix. "Sticky sessions" send one conversation to the same server. They also cut KV size per token with multi-query attention and cross-layer KV sharing. Long, repetitive conversations plus sticky routing make very high hit rates possible. Your agent workloads look similar.
@@ -81,17 +131,19 @@ In practice both give very high hit rates on agent traffic. The real-world hit r
 
 ## 3. Structured generation
 
-### The problem
+### Picture it: the problem
+
+This is Kettle Agent's ask. Picture a cook who must write an order on a form. A careful cook fills the form most of the time. A stencil over the form makes a mistake impossible: the pen can only go where the holes are. Constrained decoding is that stencil.
 
 Agents need machine-readable output: a tool call as JSON, a category from a fixed list, a date in `YYYY-MM-DD` format. A plain model sometimes writes "Sure! Here is the JSON:" before the JSON, or forgets a closing brace. Then your code retries the whole call. That costs time and tokens.
 
-**Constrained decoding** fixes this inside the engine. At each decode step, the engine knows which tokens are legal next. It sets the probability of every illegal token to zero (in practice, its logit to minus infinity) before sampling. The model can only choose among legal tokens, so the output always matches the grammar.
+**Constrained decoding** fixes this inside the engine. At each decode step, the engine knows which tokens are legal next. It sets the probability of every illegal token to zero (in practice, its logit, the raw score the model gives each token, to minus infinity) before sampling. The model can only choose among legal tokens, so the output always matches the grammar.
 
 ![Constrained decoding](../assets/boards/inference/inf-sglang-and-local-constrained-decoding.png)
 
-### How the engine knows what is legal
+### How it works: how the engine knows what is legal
 
-1. Convert the constraint (a JSON schema, a regex, or a grammar) into a **state machine**. A regex becomes a finite-state machine (FSM). A full JSON grammar with nesting needs a pushdown automaton (a state machine with a stack for brackets).
+1. Convert the constraint (a JSON schema, a regex, or a grammar) into a **state machine**. A regex becomes a finite-state machine (FSM: a diagram of states and the allowed moves between them). A full JSON grammar with nesting needs a pushdown automaton (a state machine with a stack for brackets).
 2. At each step, find the current state. Compute the **token mask**: which of the model's vocabulary tokens (about 150,000 for Qwen) lead to a legal next state.
 3. Apply the mask to the logits, sample, and move the state machine forward.
 
@@ -110,6 +162,8 @@ Today the standard library for this is **xgrammar** (Dong et al., 2024). It hand
 | SGLang | `xgrammar` (default), `outlines`, `llguidance` | `--grammar-backend` |
 | vLLM | `auto` (default; picks per request), `xgrammar`, `guidance` | `--structured-outputs-config.backend` |
 | llama.cpp | GBNF grammars (its own format), JSON schema converted to GBNF | `grammar` / `json_schema` request fields |
+
+### In real products
 
 > 🙋 **Question:** *"Anthropic and OpenAI both have 'structured outputs' and strict tool calling. Is that the same thing?"*
 >
@@ -183,6 +237,10 @@ regex: 2026-12-20
 
 ## 4. The frontend language (in brief)
 
+### Picture it
+
+Instead of ordering one dish at a time, you hand the kitchen a full written order: starter, then two mains cooked side by side. The kitchen sees the whole plan and reuses the same prep for every dish.
+
 Most production users call SGLang through the OpenAI-compatible API. But SGLang also has a Python **frontend language** for programs that call the model several times in one flow. The program describes the flow. The runtime then reuses the shared prefix automatically, runs parallel branches in one batch, and applies constraints.
 
 ```python
@@ -215,6 +273,10 @@ The important lesson is not the syntax. It is that a **program** of many calls w
 ---
 
 ## 5. Launch, API and metrics
+
+### Picture it
+
+Opening a new kitchen: one switch to start it, one door where orders come in, and one dashboard on the wall that shows how busy it is.
 
 | Task | Command or endpoint |
 |---|---|
@@ -283,6 +345,10 @@ Expected: the first request takes about 0.7-1 s on an L4 and shows `#cached-toke
 
 ## 6. vLLM vs SGLang: an honest comparison
 
+### Picture it
+
+Two kitchens, the same recipe book and the same guests: only then can you say which kitchen is faster.
+
 Both projects move fast and copy good ideas from each other. Any benchmark number from a blog is a snapshot of one model, one GPU, one version and one workload. So this table names **where each one tends to win** and why, as of late 2026, without invented numbers. Your own benchmark on your own workload is the only number that counts.
 
 | Topic | vLLM | SGLang |
@@ -307,7 +373,7 @@ A fair comparison keeps these the same on both sides:
 * speculative decoding off (or the same)
 * the benchmark client, the dataset, and the request rate or concurrency
 
- The Week 3-4 deliverable in [Lab: Agent Workloads & Prefix Caching](agent-workloads.md) gives you a plan that controls all of these.
+The Part 2 project in [Lab: Agent Workloads & Prefix Caching](agent-workloads.md) gives you a plan that controls all of these.
 
 > 🙋 **Question:** *"I saw a chart where SGLang is 3x faster than vLLM. Is that wrong?"*
 >
@@ -322,9 +388,17 @@ A fair comparison keeps these the same on both sides:
 
 ---
 
-## Part B: the local stack
+## Second half: the local stack
+
+Now the second ask: Kettle on a laptop, with no cloud.
 
 ## 7. llama.cpp: the engine under most local tools
+
+### Picture it
+
+vLLM and SGLang are restaurant kitchens: many cooks, many guests at once. llama.cpp is a very good home kitchen. It serves one family, or a few guests, on whatever stove the house has: an Apple GPU, an NVIDIA card, or only a CPU. That is exactly what a laptop mode for Kettle needs.
+
+### How it works
 
 **llama.cpp** is a C/C++ inference engine by Georgi Gerganov, built on his tensor library **ggml**. It started in March 2023 to run LLaMA on a MacBook CPU. Today it runs on Apple Metal, NVIDIA CUDA, AMD (HIP), Vulkan, Intel (SYCL) and plain CPUs. It powers, directly or indirectly, Ollama, LM Studio, and many desktop and mobile apps.
 
@@ -335,7 +409,7 @@ How it differs from vLLM and SGLang:
 | Main goal | Throughput for many users on data-center GPUs | Run well on **one** machine, any hardware |
 | Language | Python + CUDA kernels | C/C++, no Python at runtime |
 | Weights | Hugging Face safetensors (BF16, FP8, AWQ, GPTQ...) | One **GGUF** file, usually quantized |
-| Memory | Pre-allocates most GPU memory | Memory-maps the file; offloads layers to the GPU with `-ngl` |
+| Memory | Pre-allocates most GPU memory | Memory-maps the file (reads it straight from disk when needed); offloads layers to the GPU with `-ngl` |
 | Concurrency | Hundreds of requests | A few slots (`-np`), continuous batching on by default |
 | Best at | Serving traffic | Laptops, Macs, edge devices, CPU-only servers |
 
@@ -353,6 +427,14 @@ How it differs from vLLM and SGLang:
 ---
 
 ## 8. GGUF and the quant names
+
+### Picture it
+
+A Hugging Face model is a folder of many files, like ingredients from many shops. A GGUF file is a meal kit: one box with the recipe, the ingredients and the instructions. The quant name on the box (for example `Q4_K_M`) tells you how tightly the recipe book was packed.
+
+![GGUF file anatomy and how to read Q4_K_M](../assets/boards/inference/inf-sglang-and-local-gguf.png)
+
+### How it works
 
 **GGUF** is the file format of llama.cpp. One file holds everything needed to run the model:
 
@@ -385,6 +467,8 @@ Quantization stores each weight in fewer bits (see [Quantization](quantization.m
 * **K** means "K-quant": weights are grouped in super-blocks of 256. Each super-block is split into sub-blocks (for Q4_K, 8 sub-blocks of 32 weights). Each sub-block has its own scale and minimum, stored with 6 bits, plus one FP16 scale for the whole super-block. This gives better quality per bit than the old `Q4_0`.
 * **_S / _M / _L** is the mix. The file does not use one type for all tensors. `Q4_K_M` keeps some sensitive tensors (for example parts of the attention value and feed-forward output weights) at a higher type like `Q6_K`, and the rest at `Q4_K`.
 * An **importance matrix** (imatrix) is a measurement of which weights matter most on sample text. Quantizers use it to put precision where it counts.
+
+### The numbers
 
 Real sizes for Llama-3.1-8B-Instruct (8.03B parameters), from common GGUF releases (approx):
 
@@ -466,6 +550,10 @@ Expected: the first request processes about 3,000 prompt tokens and `prompt_ms` 
 
 ## 9. Ollama and MLX
 
+### Picture it
+
+If llama.cpp is the home kitchen, Ollama is a meal-kit service on top of it: it orders the kits (model files), keeps the fridge stocked, and puts food away when nobody eats. MLX is a set of kitchen tools made by Apple for its own kitchens.
+
 ### Ollama: a wrapper with a model manager
 
 **Ollama** wraps a llama.cpp-based engine (built on ggml). It adds a model registry (`ollama pull qwen3:4b`), automatic load and unload, a Modelfile format, and an HTTP API on port 11434 (native `/api/chat` and OpenAI-compatible `/v1`). You already used it in [Hands-on: Local LLM Lab](../ai-engineering/hands-on-local.md). The server-level settings map to engine concepts you now know:
@@ -521,13 +609,17 @@ Write a table:
 
 ## 10. Why Mac unified memory changes the maths
 
+### Picture it
+
 ![Mac unified memory](../assets/boards/inference/inf-sglang-and-local-mac-memory.png)
 
 On a PC with an NVIDIA card, the GPU has its own small, very fast memory (VRAM). An RTX 4090 has 24 GB at about 1 TB/s. If a model does not fit, some layers stay in system RAM. Each token must then cross PCIe (about 32 GB/s for PCIe 4.0 x16), and speed collapses.
 
 On Apple silicon, the CPU and GPU share **one** memory pool on the same package (unified memory). There is no separate VRAM, and no copy over PCIe. The pool is large: up to 128 GB on an M5 Max, up to 512 GB on an M3 Ultra. But its bandwidth is lower than a high-end NVIDIA card. In the kitchen analogy: a Mac has a huge pantry, with a slower walk.
 
-Apple silicon memory bandwidth (approx, from Apple specs; the bigger chips have two bins):
+### The numbers
+
+Apple silicon memory bandwidth (approx, from Apple specs; the bigger chips have two bins, two versions of one chip with different speeds):
 
 | Chip | Bandwidth (GB/s) | Max memory |
 |---|---|---|
@@ -573,7 +665,15 @@ for name, gb in MODELS.items():
 
 ## 11. How this connects to local0
 
-local0 is your FastAPI RAG router behind a Gravitee gateway. It runs a small Qwen3 model through Ollama on your Mac. When the local model should not answer, local0 returns **HTTP 424 (Failed Dependency)**, and the gateway reroutes the request to a cloud model. This page gives you the inference-level reasons to return 424, with numbers instead of guesses.
+### Picture it
+
+Kettle's laptop mode and your own local0 project are the same machine. A small local model answers what it can. When a question is too long, too slow or too hard, the router does not guess: it returns HTTP 424, and the gateway sends the question to a cloud model, if the customer allows it.
+
+![Laptop mode: local first, 424 to escalate](../assets/boards/inference/inf-sglang-and-local-laptop-mode.png)
+
+### How it works
+
+local0 is your FastAPI RAG router behind a Gravitee gateway. It runs a small Qwen3 model through Ollama on your Mac. When the local model should not answer, local0 returns **HTTP 424 (Failed Dependency)**, and the gateway reroutes the request to a cloud model. This lesson gives you the inference-level reasons to return 424, with numbers instead of guesses.
 
 ```text
 client -> Gravitee gateway -> local0 (FastAPI)
@@ -585,7 +685,7 @@ client -> Gravitee gateway -> local0 (FastAPI)
                          gateway policy on 424 ──────────┴──> cloud model (Claude, GPT) -> 200
 ```
 
-Inference-level escalation rules, each one tied to a concept on this page:
+Inference-level escalation rules, each one tied to a concept in this lesson:
 
 | Rule | Concept | How to measure it |
 |---|---|---|
@@ -627,6 +727,36 @@ Two more connections:
 > 🙋 **Question:** *"Why not run vLLM on my Mac instead of Ollama?"*
 >
 > vLLM and SGLang are built for NVIDIA and AMD data-center GPUs and many concurrent users. Apple silicon support for vLLM exists only as experimental or community plugins. SGLang has an experimental MLX/MPS backend. For one user on a Mac, llama.cpp, Ollama and MLX are the right tools: they read GGUF or MLX files, they use Metal well, and they start in seconds. Use vLLM or SGLang on a rented GPU when you need many users or want to learn the server internals.
+
+---
+
+## How the story ends
+
+You answer both asks with what this lesson taught.
+
+**Ask 1: JSON that never breaks.** You put Kettle Agent's tool calls behind constrained decoding. On SGLang the grammar backend is xgrammar by default; on vLLM it is chosen per request. Each tool gets a JSON schema, sent as `response_format`. At every step the engine masks every token that would break the schema, so the model can only pick legal tokens. In the lab, `json.loads` never fails, even at `temperature=1.0`. A prompt that only says "answer in JSON" has no such guarantee. Jump-forward writes the forced parts (like `"name": "`) with no model call, so the guarantee is cheap. You also tell the team the limit: the format is guaranteed, the content is not. The tool arguments still need an eval.
+
+**Ask 2: a laptop mode with a cloud fallback.** You pick the local stack for one user per machine: llama.cpp (or Ollama on top of it, or MLX) with a 4-bit file such as `Q4_K_M`. You predict the speed before you test it. On an M4 Pro (273 GB/s), Qwen2.5-7B at `Q4_K_M` (about 4.7 GB) has a decode ceiling of about 273 / 4.7 ≈ 58 tokens/s, so about 35-46 tokens/s in practice. You put the stable system prompt first, so the slot's prompt cache skips its prefill on every call. Then you copy the local0 rules into the laptop mode: if the prompt does not fit `num_ctx`, or the predicted TTFT or total time is over budget, or no slot is free, or the output fails the schema, the router returns 424. The gateway escalates to a cloud model only where the customer's policy allows it. A short question stays on the laptop. A 6,000-token context (about 10 s of prefill at 600 tok/s) goes to the cloud, with a reason you can measure.
+
+Kettle now has two engines in the data center and one on the laptop. Next, the finance team finds a surprise on the bill. That is [Lesson 7](agent-workloads.md).
+
+---
+
+## 🛠️ Build it
+
+This lesson feeds two projects.
+
+**Part 2 project (engines):** the SGLang half of the vLLM vs SGLang benchmark. Keep the SGLang server command, version and results in the same repo as the vLLM results (layout in [vLLM Deep Dive](vllm.md)). The full agent-workload comparison is in [Lab: Agent Workloads & Prefix Caching](agent-workloads.md).
+
+**Local angle (for local0):** a measured table of your Mac, used by the local0 router to decide when to return 424:
+
+```text
+results/local-mac.md
+| date | Mac chip | RAM | stack (llama.cpp/MLX/Ollama) + version | model | quant | file GB | pp512 tok/s | pp2048 tok/s | tg128 tok/s | ceiling (BW/GB) | % of ceiling |
+|------|----------|-----|----------------------------------------|-------|-------|---------|-------------|--------------|-------------|-----------------|--------------|
+```
+
+Chart to draw: **decode tok/s vs file size (GB)** for Q4_K_M, Q5_K_M, Q8_0 (and F16 if it fits), with the line `bandwidth / size` drawn on top. The points should follow the line. That one chart proves "decode is bandwidth-bound" on your own hardware.
 
 ---
 
@@ -685,24 +815,6 @@ The prompt plus answer does not fit the local context (KV cache); predicted TTFT
 * "Explain Q4_K_M." Block-wise 4-bit K-quant, medium mix, about 4.85 bits per weight, the usual default for local use.
 
 **Strong answer shape:** mechanism -> number -> trade-off -> how you would measure it. Example: "On a Mac, decode is about bandwidth over model bytes: an 8B model at Q4_K_M is about 4.9 GB, so an M4 Pro at 273 GB/s tops out near 56 tokens/s. Prefill is compute-bound and slow, so for long RAG prompts I would return 424 and let the gateway escalate once predicted TTFT passes the budget."
-
----
-
-## 📏 Deliverable / write the number down
-
-This page feeds two deliverables.
-
-**Week 3-4 (engines):** the SGLang half of the vLLM vs SGLang benchmark. Keep the SGLang server command, version and results in the same repo as the vLLM results (layout in [vLLM Deep Dive](vllm.md)). The full agent-workload comparison is in [Lab: Agent Workloads & Prefix Caching](agent-workloads.md).
-
-**Local angle (for local0):** a measured table of your Mac, used by the local0 router to decide when to return 424:
-
-```text
-results/local-mac.md
-| date | Mac chip | RAM | stack (llama.cpp/MLX/Ollama) + version | model | quant | file GB | pp512 tok/s | pp2048 tok/s | tg128 tok/s | ceiling (BW/GB) | % of ceiling |
-|------|----------|-----|----------------------------------------|-------|-------|---------|-------------|--------------|-------------|-----------------|--------------|
-```
-
-Chart to draw: **decode tok/s vs file size (GB)** for Q4_K_M, Q5_K_M, Q8_0 (and F16 if it fits), with the line `bandwidth / size` drawn on top. The points should follow the line. That one chart proves "decode is bandwidth-bound" on your own hardware.
 
 ---
 

@@ -1,8 +1,52 @@
-# Latency & Cost Metrics
+# Lesson 1: Latency & Cost Metrics
 
-> **Back to:** [Inference Engineering (intro)](../ai-engineering/inference.md) showed prefill vs decode and batching. [Hands-on: Local LLM Lab](../ai-engineering/hands-on-local.md) measured "time to first word" and "writing speed" on a Mac. This page gives those numbers their real names, their formulas, and their price.
+**Part 1: How inference works** · about 3 hours (1.5 h reading, 1.5 h labs) · [previous: the tutorial start](README.md) · [next lesson](kv-cache.md)
 
-**Week 1** · about 3 hours (1.5 h reading, 1.5 h labs) · after this page you can:
+> **Before this lesson:** [Inference Engineering (intro)](../ai-engineering/inference.md) showed prefill vs decode and batching. [Hands-on: Local LLM Lab](../ai-engineering/hands-on-local.md) measured "time to first word" and "writing speed" on a Mac. This lesson gives those numbers their real names, their formulas, and their price.
+
+---
+
+## The story
+
+You just joined **Kettle**, a small AI startup, as its first inference engineer. Kettle runs two products on its own GPUs (graphics chips that run the model): **Kettle Help**, a customer-support chatbot, and **Kettle Agent**, a coding agent like Claude Code.
+
+Today is launch day. By noon, the support channel is full of one message: *"Kettle is slow."* Then the CEO writes: *"The GPU bill is too high. Fix it."*
+
+You ask the users what "slow" means. You get three different answers:
+
+* A Kettle Help user says: "I press Enter, and nothing appears for seconds."
+* Another Kettle Help user says: "The answer appears, but it types out too slowly."
+* A Kettle Agent user says: "One bug fix took more than two minutes. Every single step looked fast."
+
+These are three different problems. They have three different causes and three different fixes. "Too expensive" is a fourth number. Nobody at Kettle can fix any of them yet, because nobody measures them. In this lesson, you give each one its real name, a formula and a script that measures it.
+
+![Launch day: four complaints, four numbers](../assets/boards/inference/inf-metrics-launch-day.png)
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| **Token** | A small piece of text that the model reads or writes, often part of a word | One spoonful of the answer |
+| **Prefill** | Phase 1: the model reads the whole prompt in one pass | The chef reads the full order |
+| **Decode** | Phase 2: the model writes the answer, one token per step | The chef sends one spoonful at a time |
+| **TTFT** (time to first token) | Time from "send" until the first word arrives | How long until the first spoonful |
+| **ITL** (inter-token latency) | The gap between two streamed tokens | The pause between two spoonfuls |
+| **TPOT** (time per output token) | The average gap after the first token | The average speed of the spoonfuls |
+| **E2E latency** (end-to-end) | Time from "send" until the last token | The whole meal, start to finish |
+| **Throughput** | Work done per second: tokens/s or requests/s | Plates the kitchen sends out per minute |
+| **Batch** | The requests that the GPU works on in the same step | One tray that carries many guests' plates |
+| **Queueing delay** | Time a request waits before any work starts | The order ticket waits on the rail |
+| **Percentile** (p50, p99) | "This share of requests was this fast or faster" | Line up 100 guests by wait time; p99 is guest 99 |
+| **SLO** (service level objective) | A target for a number, for example "TTFT ≤ 500 ms" | The promise "food in 10 minutes" |
+| **Goodput** | Requests per second that meet every SLO target | Plates that arrive hot and on time |
+| **$ per 1M tokens** | What one million tokens cost you in GPU time | The price of a million spoonfuls |
+| **Prompt caching** | The server keeps the work for a prompt start it saw before | The chef keeps notes for a regular guest |
+
+---
+
+## What you will be able to do
 
 * Explain TTFT, TPOT, ITL, E2E latency, throughput and goodput, and say which one a user feels in each product.
 * Calculate E2E latency, $ per 1M tokens and goodput from raw numbers, with no tools.
@@ -12,26 +56,28 @@
 
 ---
 
-## Why this page exists
+## Why these numbers matter
 
 Every inference conversation in a job interview, a design review or an incident call uses the same six or seven numbers. If you do not know them exactly, you cannot compare two engines, two GPUs or two vendors.
 
-A real example: you open Claude Code in a big repo and type a question. The first word takes several seconds to appear. Then the answer streams quickly. Two different numbers describe these two experiences: **TTFT** (the wait) and **TPOT** (the speed of the stream). They have different causes and different fixes. If you only say "it is slow", nobody can help you.
+A real example: you open Claude Code in a big repo and type a question. The first word takes several seconds to appear. Then the answer streams quickly. Two different numbers describe these two experiences: **TTFT** (the wait) and **TPOT** (the speed of the stream). They have different causes and different fixes. If you only say "it is slow", nobody can help you. That is exactly the problem on Kettle's launch day.
 
-**The kitchen version:** an order arrives at the kitchen. It waits on the rail (queue). The chef reads the full order (prefill), and the last step of reading also plates the first spoonful (first token). Then the chef sends one spoonful at a time (decode). The guest measures "how long until I get anything" and "how fast do the spoonfuls come".
+**Picture it: the kitchen.** An order arrives at the kitchen. It waits on the rail (the **queue**). The chef reads the full order (**prefill**). The last step of reading also plates the first spoonful (the **first token**). Then the chef sends one spoonful at a time (**decode**). The guest measures two things: "how long until I get anything" and "how fast do the spoonfuls come".
 
 ---
 
 ## Prefill vs decode, seen from the user's chair
 
-The intro page explained the two phases. Here is what each phase **looks like** to a user.
+**Picture it.** A Kettle Help user sends a question. First they see a spinner: the chef reads the order. Then words type themselves out: the chef sends spoonfuls. These are the two phases of every request.
+
+**How it works.** The intro page explained the two phases. Here is what each phase **looks like** to a user. The **KV cache** in the table is the model's notebook: what it remembers about the tokens it already read ([Lesson 2](kv-cache.md) is all about it). **HBM** is the GPU's main memory, the pantry shelf.
 
 | Phase | What the GPU does | What the user sees | What makes it worse |
 |---|---|---|---|
 | **Prefill** | Reads all prompt tokens in one parallel pass. Builds the KV cache. | A spinner. Nothing on screen. | Long prompts: big system prompts, RAG chunks, a whole repo, long chat history |
 | **Decode** | Writes one token per pass, for every active request in the batch. | Text that types itself out. | Big model, slow memory, big batch, long KV cache |
 
-Real examples of each:
+**In real products**, you see both phases every day:
 
 * **Claude Code on a large repo.** The agent sends tens of thousands of tokens of context (files, tool definitions, history). Prefill of that context is most of the wait before the first word. Prompt caching makes the next turn start faster because the server reuses the KV cache of the unchanged prefix.
 * **ChatGPT streaming.** OpenAI streams tokens because decode is slow. If the app waited for the full answer, a 500-token reply at 40 tokens/s would show a blank screen for ~12 s. Streaming turns that into ~0.5 s of waiting and then text the user can read.
@@ -39,11 +85,15 @@ Real examples of each:
 
 > 🙋 **Question:** *"Prefill is 'fast', but Claude Code still waits seconds. Why?"*
 >
-> Prefill is fast **per token**, not free. Prefill work is about `2 × parameters × prompt tokens` floating point operations (FLOPs, one multiply or one add each). For an 8-billion-parameter model and a 100,000-token prompt, that is `2 × 8e9 × 1e5 = 1.6e15` FLOPs. An H100 does ~989e12 FLOPs per second at BF16, and real code reaches about half of that. So: `1.6e15 ÷ (0.5 × 989e12) ≈ 3.2 s`. A 70B model on one H100 would need ~28 s for the same prompt. That is why big providers split the model over many GPUs and cache prefixes. Long-prompt attention adds more work on top, because each token compares itself with all earlier tokens.
+> Prefill is fast **per token**, not free. Prefill work is about `2 × parameters × prompt tokens` floating point operations (FLOPs, one multiply or one add each). For an 8-billion-parameter model and a 100,000-token prompt, that is `2 × 8e9 × 1e5 = 1.6e15` FLOPs.
+>
+> An H100 (NVIDIA's main data-centre GPU) does ~989e12 FLOPs per second at BF16 (16-bit numbers), and real code reaches about half of that. So: `1.6e15 ÷ (0.5 × 989e12) ≈ 3.2 s`. A 70B model on one H100 would need ~28 s for the same prompt. That is why big providers split the model over many GPUs and cache prefixes. Long-prompt attention adds more work on top, because each token compares itself with all earlier tokens.
 
 ---
 
 ## The four latency numbers
+
+**Picture it.** Follow one Kettle Help request with a stopwatch. You press "start" when the user presses Enter. You write down the time when the first word arrives, the time of every word after it, and the time of the last word. Those time stamps give you all four latency numbers.
 
 ![One request, four numbers](../assets/boards/inference/inf-metrics-timeline.png)
 
@@ -60,7 +110,7 @@ TTFT = network + queue wait + prefill (its last position's logits give token 1) 
 * **Network:** client to gateway to server. Usually 5-50 ms in one region. More if the gateway calls an auth service or a guardrail model first.
 * **Queue wait:** the request waits because the server has no free slot or no free KV cache memory. This part explodes under load.
 * **Prefill:** grows with prompt length. Approx linear for short prompts, worse for very long prompts.
-* **Token 1 comes out of prefill.** The prefill pass computes logits for the last prompt position, and the server samples token 1 from them. Every later token needs one decode step, so decode steps live in TPOT, not in TTFT. Detokenizing and writing the first SSE chunk add well under a few ms.
+* **Token 1 comes out of prefill.** The prefill pass computes **logits** (a score for every possible next token) for the last prompt position, and the server samples token 1 from them. Every later token needs one decode step, so decode steps live in TPOT, not in TTFT. Detokenizing (turning token ids back into text) and writing the first **SSE** chunk (server-sent events, the streaming format of chat APIs) add well under a few ms.
 
 TTFT is the number a user feels as "is it alive?". In a chat UI, a TTFT above ~1-2 s feels broken. In a voice agent, a TTFT above ~0.5 s feels like an awkward silence on the phone.
 
@@ -70,7 +120,7 @@ TTFT is the number a user feels as "is it alive?". In a chat UI, a TTFT above ~1
 
 ITL values are not all equal. Real reasons for a spike:
 
-* A new request with a long prompt joins the batch, and its prefill runs in the same GPU step. Every request in the batch waits for that step. (vLLM's chunked prefill splits big prefills into smaller pieces to limit this; see [vLLM Deep Dive](vllm.md).)
+* A new request with a long prompt joins the batch, and its prefill runs in the same GPU step. Every request in the batch waits for that step. (vLLM, a popular open-source serving engine, has a feature called chunked prefill. It splits big prefills into smaller pieces to limit this; see [vLLM Deep Dive](vllm.md).)
 * The server runs out of KV cache memory and pauses (preempts) a request.
 * Python garbage collection, a slow network hop, or a proxy that buffers the stream.
 
@@ -97,7 +147,7 @@ per-request decode speed = 1 ÷ 0.0251 ≈ 40 tokens/s
 
 > 🙋 **Question:** *"Is one streamed chunk always one token?"*
 >
-> No. Most servers send one token per chunk, but some group tokens. Speculative decoding can accept 3-4 tokens in one step and send them together. If you compute ITL per chunk, you get fewer, bigger gaps. The script on this page prints "tokens per streamed chunk" so you can check. For TPOT, always use the server's token count (`usage.completion_tokens`), not the chunk count.
+> No. Most servers send one token per chunk, but some group tokens. Speculative decoding (a trick that guesses several tokens and checks them in one step, see [Lesson 9](speculative-decoding.md)) can accept 3-4 tokens in one step and send them together. If you compute ITL per chunk, you get fewer, bigger gaps. The script in this lesson prints "tokens per streamed chunk" so you can check. For TPOT, always use the server's token count (`usage.completion_tokens`), not the chunk count.
 
 ### E2E latency
 
@@ -118,6 +168,10 @@ Two lessons hide in this formula:
 1. **For long answers, TPOT dominates.** 12.5 of the 12.9 s are decode. Halving TTFT saves 0.2 s. Halving TPOT saves 6.2 s.
 2. **For agents, E2E multiplies.** A coding agent does a loop: think, call a tool, read the result, think again. Twenty steps with TTFT 0.8 s and 300 output tokens at 20 ms each give `20 × (0.8 + 0.02 × 299) ≈ 136 s`. The user waits more than two minutes, even though every single call "looks fast". This is why agent platforms care about TTFT with long cached contexts and about the number of output tokens per step.
 
+This is the Kettle Agent complaint from launch day. Each step looks fast. Twenty steps make the user wait more than two minutes.
+
+**In real products**, each product feels a different number most:
+
 | Product | The number users feel most | Why |
 |---|---|---|
 | Chat (ChatGPT, Claude.ai) | TTFT, then TPOT | They read as it streams. After ~20 tokens/s, faster streaming feels the same. |
@@ -130,7 +184,7 @@ Two lessons hide in this formula:
 
 **💻 Mac** · 10 minutes · needs Ollama (from [Hands-on: Local LLM Lab](../ai-engineering/hands-on-local.md)).
 
-This script works with **any** OpenAI-compatible server: Ollama, llama.cpp `llama-server`, vLLM, SGLang. It streams each request and records a time stamp for every chunk.
+This script works with **any** OpenAI-compatible server (a server that speaks the same HTTP API as OpenAI): Ollama, llama.cpp `llama-server`, vLLM, SGLang. It streams each request and records a time stamp for every chunk.
 
 ```bash
 ollama pull qwen2.5:1.5b
@@ -269,7 +323,9 @@ Your numbers will differ by chip. Expect TTFT in the tens to low hundreds of ms 
 
 ## Throughput: three numbers that people mix up
 
-**Throughput** is "work done per second". The word alone is ambiguous. Always say which one.
+**Picture it.** The chef walks to the pantry once per step and carries back the whole recipe book (the **weights**, the numbers the model learned). With one guest, one walk gives one spoonful. With 64 guests on the tray, the same walk gives 64 spoonfuls. The kitchen sends out many more plates per minute. But each walk takes a bit longer, because the tray is heavier. So each guest waits a bit longer for their next spoonful.
+
+**How it works.** **Throughput** is "work done per second". The word alone is ambiguous. Always say which one.
 
 | Name | Unit | Formula | Who cares |
 |---|---|---|---|
@@ -280,7 +336,7 @@ Your numbers will differ by chip. Expect TTFT in the tens to low hundreds of ms 
 
 These numbers move in **opposite** directions when you add users. Batching shares one read of the weights between all requests in a step, so the server writes more tokens per second in total. But every step gets a bit slower, so each user gets fewer tokens per second.
 
-Theoretical ceilings for Llama-3.1-8B in BF16 on one H100 (3.35 TB/s), each user with 2,048 tokens of context. Each decode step must read the weights (16 GB) plus every user's KV cache (2,048 tokens × 128 KiB = 0.27 GB per user). The arithmetic is in [GPU Basics](gpu-basics.md) and [KV Cache Math](kv-cache.md).
+**The numbers.** Theoretical ceilings (the best possible speed) for Llama-3.1-8B in BF16 (16-bit numbers, 2 bytes per weight) on one H100 (an NVIDIA data-centre GPU with 3.35 TB/s of memory speed), each user with 2,048 tokens of context. Each decode step must read the weights (16 GB) plus every user's KV cache (2,048 tokens × 128 KiB = 0.27 GB per user). The arithmetic is in [GPU Basics](gpu-basics.md) and [KV Cache Math](kv-cache.md).
 
 | Batch (users) | Step time | Per-user tokens/s | System tokens/s |
 |---|---|---|---|
@@ -293,6 +349,8 @@ Theoretical ceilings for Llama-3.1-8B in BF16 on one H100 (3.35 TB/s), each user
 
 Real engines reach maybe 50-80% of these ceilings. The shape is what matters: **system throughput grows ~50×, per-user speed falls ~5×.** Every serving decision is a choice of a point on this curve.
 
+![More guests per trip: system tokens/s up, per-user tokens/s down](../assets/boards/inference/inf-metrics-throughput-curve.png)
+
 > 🙋 **Question:** *"Then why not always run batch 256?"*
 >
 > Three reasons. First, 40 tokens/s per user is fine for chat, but bad for a voice agent or a coding agent that does 30 steps. Second, 256 users × 2,048 tokens of KV cache is ~69 GB, which does not fit next to 16 GB of weights on an 80 GB GPU. Third, a bigger batch makes every new request wait longer to get a slot, so TTFT increases. The best batch size depends on the SLO. That is the point of goodput, below.
@@ -303,7 +361,11 @@ Real engines reach maybe 50-80% of these ceilings. The shape is what matters: **
 
 ## Queueing delay: the hidden part of TTFT
 
-**Queueing delay** is the time a request waits before the server starts its prefill. It is zero when the server is idle and it grows without limit when requests arrive faster than the server finishes them.
+**Picture it: the dinner rush.** The kitchen has 64 seats. On a normal evening, every guest sits down at once. On the busiest evening of the year, 120 guests are in the restaurant at the same time. 56 of them stand at the door with an order ticket. Their wait counts in TTFT, but the chef never sees it.
+
+![The dinner rush: the queue and the utilisation curve](../assets/boards/inference/inf-metrics-queue.png)
+
+**How it works.** **Queueing delay** is the time a request waits before the server starts its prefill. It is zero when the server is idle and it grows without limit when requests arrive faster than the server finishes them.
 
 **Little's law** connects three numbers for any stable system:
 
@@ -312,7 +374,7 @@ requests in the system = arrival rate × time each request stays
 L = λ × W
 ```
 
-Real example, a customer-support bot on Black Friday. Normal traffic is 2 requests/s. On Black Friday it is 20 requests/s. Each request stays ~6 s (TTFT + 250 tokens of decode).
+**The numbers.** Real example, a customer-support bot (like Kettle Help) on Black Friday. Normal traffic is 2 requests/s. On Black Friday it is 20 requests/s. Each request stays ~6 s (TTFT + 250 tokens of decode).
 
 ```
 L = 20 req/s × 6 s = 120 requests in flight at the same time
@@ -320,7 +382,7 @@ L = 20 req/s × 6 s = 120 requests in flight at the same time
 
 If the engine allows only 64 running requests (vLLM `--max-num-seqs 64`) or the KV cache fits only 64, then 56 requests wait. The wait makes each request stay longer, so `W` grows, so `L` grows. The queue grows every second until traffic drops or you add a **replica** (one more copy of the model server).
 
-How fast the wait grows near full load: for a simple queue model (M/M/1), the average wait in the queue is `ρ ÷ (1 − ρ)` times the service time, where `ρ` is utilisation (busy fraction).
+How fast the wait grows near full load: for a simple queue model (M/M/1: requests arrive at random, one server works on them), the average wait in the queue is `ρ ÷ (1 − ρ)` times the service time, where `ρ` is utilisation (busy fraction).
 
 | Utilisation ρ | Wait in queue (× service time) |
 |---|---|
@@ -366,7 +428,9 @@ request throughput         1.10 requests/s
 
 ## Percentiles: why the mean is not enough
 
-A **percentile** says "X% of requests were at or below this value". p50 is the median. p95 means 1 in 20 requests is slower. p99 means 1 in 100 is slower.
+**Picture it.** Line up 100 Kettle Help requests from fastest to slowest. The request in the middle (number 50) is the **p50**. Request number 99 is the **p99**. The mean (the average) is a number that maybe no request had at all.
+
+**How it works.** A **percentile** says "X% of requests were at or below this value". p50 is the median. p95 means 1 in 20 requests is slower. p99 means 1 in 100 is slower.
 
 The mean is a bad summary for latency. Ten requests: nine take 0.3 s and one takes 12 s (it waited behind a 100k-token prompt). The mean is 1.47 s. No request took 1.47 s. The p50 is 0.3 s and the p99 is ~12 s. Both tell you something true.
 
@@ -383,6 +447,8 @@ The mean is a bad summary for latency. Ten requests: nine take 0.3 s and one tak
 | 10 | 9.6% |
 | 20 | 18.2% |
 | 50 | 39.5% |
+
+![One slow call makes the whole agent task slow](../assets/boards/inference/inf-metrics-fanout.png)
 
 **Rule:** write SLOs on p95 or p99, never on the mean. Report p50 too, so people see the typical case.
 
@@ -421,9 +487,11 @@ task with 50 calls: p50 of slowest call = 1.50s, share of tasks with a p99 call 
 
 ## Goodput: the number the business needs
 
+**Picture it.** A kitchen can send out more plates per hour by piling more plates on every tray. But if half the plates arrive cold, the guests are not happier. **Goodput** counts only the plates that arrive hot and on time.
+
 ![Throughput up, goodput down](../assets/boards/inference/inf-metrics-goodput.png)
 
-An **SLO** (service level objective) is a target for a latency number, for example "TTFT ≤ 500 ms and TPOT ≤ 50 ms".
+**How it works.** An **SLO** (service level objective) is a target for a latency number, for example "TTFT ≤ 500 ms and TPOT ≤ 50 ms".
 
 **Goodput** is the number of requests per second that **meet every SLO target**. The DistServe paper (Zhong et al., OSDI 2024) made the term popular for LLM serving. It defines goodput as the maximum request rate a system can serve while a target share of requests (for example 90%) meets both the TTFT and the TPOT SLO.
 
@@ -480,6 +548,8 @@ voice: throughput 10.0 req/s, 14% meet SLO, goodput 1.4 req/s
 
 ## SLOs per product
 
+**Picture it.** A café and a fine-dining restaurant promise different things. The café promises coffee in two minutes. The restaurant promises a ten-course dinner in two hours. Both can keep their promise. Kettle Help and Kettle Agent also need different promises.
+
 There is no universal "good TTFT". Each product has its own budget. The numbers below are typical starting points (approx), not standards.
 
 | Product | TTFT target | TPOT / speed target | Other targets | Why |
@@ -496,15 +566,17 @@ There is no universal "good TTFT". Each product has its own budget. The numbers 
 
 ## Cost per 1M tokens
 
+**Picture it.** You rent the kitchen by the hour. The rent is the same if the chef cooks one plate or a thousand plates in that hour. So the price of one plate depends on how many plates you make. This is the answer to the CEO's "the GPU bill is too high".
+
 ![You rent hours, you sell tokens](../assets/boards/inference/inf-metrics-cost.png)
 
-You pay for GPUs **by the hour**. Your users (or your company) think **per token**. The conversion:
+**How it works.** You pay for GPUs **by the hour**. Your users (or your company) think **per token**. The conversion:
 
 ```
 $ per 1M output tokens = ($ per GPU-hour) ÷ (output tokens/s × 3600) × 1,000,000
 ```
 
-Worked examples (GPU prices approx, late 2026, check current):
+**The numbers.** Worked examples (GPU prices approx, late 2026, check current). The L4 is a cheaper NVIDIA GPU with slower memory:
 
 | GPU, price | Measured system output tokens/s | Tokens per hour | $ per 1M output tokens |
 |---|---|---|---|
@@ -522,7 +594,7 @@ Three things these numbers teach:
 
 ### Why APIs price output higher than input
 
-API providers publish separate prices. For example, the Anthropic price list (late 2026) for Claude Sonnet 5.6:
+**In real products**, API providers publish separate prices. For example, the Anthropic price list (late 2026) for Claude Sonnet 5.6:
 
 | Token type | $ per 1M tokens | Relative to input |
 |---|---|---|
@@ -534,7 +606,7 @@ API providers publish separate prices. For example, the Anthropic price list (la
 
 Check the current price page: providers change prices often, and the cache-hit multiplier differs by model (0.1× on many older models). OpenAI and Google also discount cached input; check their current pages.
 
-The ratios come from the physics on this page:
+The ratios come from the physics in this lesson:
 
 * **Output costs ~5× input** because decode is slow. One decode step makes **one** token per request. One prefill step reads **thousands** of prompt tokens in parallel. So one output token uses much more GPU time than one input token.
 * **Cached input costs ~5-10% of input** because the provider skips the prefill. It already has the KV cache for that prefix. It pays only to store the KV cache for a few minutes. That is why the cache has a time to live (5 minutes or 1 hour).
@@ -599,7 +671,7 @@ Change `system_out_tps` to 120 (a GPU with one user). The self-hosted cost rises
 
 * **Measure at the client and at the server.** The client (or the gateway) sees network, TLS, auth and proxy buffering. The server sees only queue, prefill and decode. If client TTFT is 900 ms and server TTFT is 200 ms, the problem is not the GPU.
 * **Proxies can break streaming.** A gateway or load balancer that buffers responses turns a stream into one big response. TTFT then equals E2E. Check for buffering when you put an inference server behind a gateway (in Gravitee, this is a policy and endpoint configuration question).
-* **Server metrics:** vLLM exposes Prometheus metrics on `/metrics` by default (SGLang does it when you start it with `--enable-metrics`), including TTFT and inter-token latency histograms, running and waiting request counts, and KV cache usage. Run `curl -s localhost:8000/metrics | grep -iE "ttft|time_to_first|inter_token|waiting|kv_cache"` on a vLLM server to see the current names. Details are in [Observability for Inference](observability.md).
+* **Server metrics:** vLLM exposes Prometheus metrics (Prometheus is a common system that collects numbers from servers) on `/metrics` by default (SGLang does it when you start it with `--enable-metrics`), including TTFT and inter-token latency histograms, running and waiting request counts, and KV cache usage. Run `curl -s localhost:8000/metrics | grep -iE "ttft|time_to_first|inter_token|waiting|kv_cache"` on a vLLM server to see the current names. Details are in [Observability for Inference](observability.md).
 * **Token counts are model-specific.** The same text gives different token counts on different tokenizers. When you compare $ per 1M tokens across models, compare $ per task too.
 
 ### 🧪 Try it yourself: the same script on a real GPU server
@@ -622,6 +694,47 @@ Expected shape: at concurrency 1, TTFT is tens of ms and TPOT is a few ms. At co
 
 * `--ignore-eos` forces every request to write exactly 256 tokens. Without it, some requests stop early and throughput numbers are not comparable.
 * Compare "system output throughput" at concurrency 1 and 32, then put both into the cost formula. That ratio is the cost lever of batching on real hardware.
+
+---
+
+## How the story ends
+
+Back to launch day. You now turn each complaint into a number, a cause and a first fix:
+
+* **"Nothing appears for seconds"** is **TTFT**. The two usual causes are queueing and long prompts. On your Mac, 4 requests in flight pushed TTFT from ~87 ms to ~2,740 ms, and TPOT did not change. So you check queue depth and prompt length first, and you put a buffering proxy on the list too.
+* **"It types out too slowly"** is **TPOT** (and ITL p99 for stutter). A reader needs about 20 tokens/s, which is a TPOT of ≤ 50 ms. Faster than that looks the same to a reader.
+* **"One bug fix took two minutes"** is **E2E per step × steps**. Twenty steps at TTFT 0.8 s and 300 output tokens at 20 ms each give `20 × (0.8 + 0.02 × 299) ≈ 136 s`. The fixes are fewer output tokens per step and prefix caching of the repo context, not a faster first word.
+* **"The GPU bill is too high"** is **$ per 1M output tokens**. The same H100 at $2.50/h costs $5.79 per 1M tokens with 1 user and $0.28 with 64 users. The bill falls when the GPU stays busy, but only while the users still get their SLO. So you report cost **at goodput**.
+
+You write one page for the whole team. It is now pinned in Kettle's engineering channel:
+
+| Number | Formula | Kettle Help (chat) target | Kettle Agent (coding agent) target |
+|---|---|---|---|
+| TTFT | network + queue wait + prefill | p95 ≤ ~1 s | p95 ≤ ~2-5 s with 50k+ tokens of context |
+| TPOT | `(E2E − TTFT) ÷ (output_tokens − 1)` | ≤ ~50 ms (≥ 20 tokens/s) | ≥ 50 tokens/s helps |
+| ITL p99 | the gaps between streamed tokens | low, so the text does not freeze | less important: nobody reads tool calls live |
+| E2E | `TTFT + TPOT × (output_tokens − 1)`, then × steps per task | — | task time |
+| Goodput | requests that met every SLO ÷ test time | the number for capacity planning | the number for capacity planning |
+| $ per 1M output tokens | `($ per GPU-hour) ÷ (output tokens/s × 3600) × 1,000,000` | quote it at goodput | also report $ per task |
+
+Every number on the sheet comes with a percentile, a load level and a prompt and output length. In the next lesson, a new problem arrives: the memory that limits how many users fit on one GPU.
+
+---
+
+## 🛠️ Build it
+
+This lesson starts the Part 1 project: the benchmark repo of [Lesson 4: Lab: Your First Benchmark](first-benchmark.md). Add these to the repo now:
+
+1. `tools/stream_metrics.py`: the script from this lesson.
+2. `docs/metrics.md`: a one-page glossary in your own words, with each formula from this lesson (the Kettle metrics sheet above is a good start).
+3. `results/mac-baseline.md`: your Mac numbers in this table:
+
+| Date | Machine | Server | Model | Concurrency | Max tokens | TTFT p50 / p99 (ms) | TPOT p50 (ms) | ITL p99 (ms) | System out tokens/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-24 | M4 Pro 24 GB | Ollama 0.20 | qwen2.5:1.5b | 1 | 128 | 87 / 89 | 6.7 | 8.7 | 138 |
+| | | | | 4 | 128 | | | | |
+
+4. One chart: TTFT p50 vs concurrency (1, 2, 4, 8) for Ollama with `OLLAMA_NUM_PARALLEL=1` and `=4`. Two lines. The gap between them is "queueing vs batching" in one picture.
 
 ---
 
@@ -702,23 +815,6 @@ The strongest signal: you say **which number, at which percentile, at which load
 
 ---
 
-## 📏 Deliverable / write the number down
-
-This page feeds the Week 1-2 deliverable (the benchmark repo in [Lab: Your First Benchmark](first-benchmark.md)). Add these to the repo now:
-
-1. `tools/stream_metrics.py`: the script from this page.
-2. `docs/metrics.md`: a one-page glossary in your own words, with each formula from this page.
-3. `results/mac-baseline.md`: your Mac numbers in this table:
-
-| Date | Machine | Server | Model | Concurrency | Max tokens | TTFT p50 / p99 (ms) | TPOT p50 (ms) | ITL p99 (ms) | System out tokens/s |
-|---|---|---|---|---|---|---|---|---|---|
-| 2026-12-24 | M4 Pro 24 GB | Ollama 0.20 | qwen2.5:1.5b | 1 | 128 | 87 / 89 | 6.7 | 8.7 | 138 |
-| | | | | 4 | 128 | | | | |
-
-4. One chart: TTFT p50 vs concurrency (1, 2, 4, 8) for Ollama with `OLLAMA_NUM_PARALLEL=1` and `=4`. Two lines. The gap between them is "queueing vs batching" in one picture.
-
----
-
 ## 📚 Go deeper
 
 * **DistServe:** Zhong et al., "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving", OSDI 2024. The goodput definition and the case for splitting prefill and decode. [arXiv:2401.09670](https://arxiv.org/abs/2401.09670)
@@ -727,4 +823,4 @@ This page feeds the Week 1-2 deliverable (the benchmark repo in [Lab: Your First
 * **Anthropic pricing and prompt caching:** the price list with input, output, cache write and cache hit prices. [platform.claude.com/docs/en/about-claude/pricing](https://platform.claude.com/docs/en/about-claude/pricing)
 * **NVIDIA, "LLM Inference Benchmarking: Fundamental Concepts"** (NVIDIA technical blog, 2025): the same metric vocabulary as used by GenAI-Perf and NIM.
 * **Little's law:** any queueing theory introduction. Good next step: "Performance Modeling and Design of Computer Systems" by Mor Harchol-Balter.
-* Next page: [KV Cache Math](kv-cache.md), where the memory that limits batch size comes from.
+* Next lesson: [Lesson 2: KV Cache Math](kv-cache.md), where the memory that limits batch size comes from.

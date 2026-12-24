@@ -1,8 +1,45 @@
-# vLLM Deep Dive
+# Lesson 5: vLLM Deep Dive
 
-> **Back to:** [Inference Engineering (intro)](../ai-engineering/inference.md) named vLLM as "the popular default". [KV Cache Math](kv-cache.md) showed how many bytes each token costs. [GPU Basics & the Roofline](gpu-basics.md) showed why decode is bandwidth-bound. [Latency & Cost Metrics](metrics.md) defined TTFT, TPOT, ITL and goodput. [Lab: Your First Benchmark](first-benchmark.md) ran `vllm serve` once. This page opens the box.
+**Part 2: Serving engines** · about 8 hours (4 h reading, 4 h labs on a rented GPU) · [previous lesson](first-benchmark.md) · [next lesson](sglang-and-local.md)
 
-**Week 3-4** · about 8 hours (4 h reading, 4 h labs on a rented GPU) · After this page you can:
+> **Where you are:** [Inference Engineering (intro)](../ai-engineering/inference.md) named vLLM as "the popular default". [KV Cache Math](kv-cache.md) showed how many bytes each token costs. [GPU Basics & the Roofline](gpu-basics.md) showed why decode is bandwidth-bound. [Latency & Cost Metrics](metrics.md) defined TTFT, TPOT, ITL and goodput. [Lab: Your First Benchmark](first-benchmark.md) ran `vllm serve` once. This lesson opens the box.
+
+---
+
+## The story
+
+When you joined Kettle, Kettle Help (the support chatbot) ran on a simple Python server that a founder wrote in two days. It loaded the model, collected a few chats, and ran them together until all of them were done. It worked on a quiet day.
+
+Then you looked at the GPU. Each chat got a big block of GPU memory for the longest possible conversation, "just in case". Most chats are short, so most of that memory sat empty. And because a batch left the GPU together, a customer who asked "What are your opening hours?" waited for the slowest answer in the batch, a 400-token refund explanation. New customers stood in a queue while the GPU had free capacity.
+
+![Kettle Help on the old server: reserved memory and a batch that waits for its slowest answer](../assets/boards/inference/inf-vllm-story-old-server.png)
+
+The CTO asks you one question: "Can we serve more customers on the same GPUs, and stop the long waits?" Your answer is to move Kettle Help to vLLM. In this lesson you open vLLM up, part by part, and learn which part fixes which problem. At the end you tune it for Kettle Help, and you can read its logs and metrics like a dashboard.
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| **vLLM** | An open-source program that runs a model for many users at the same time | A busy restaurant kitchen with a head chef |
+| **KV cache** | The notes the model keeps about every token of a conversation, so it does not read the conversation again | Each guest's notebook |
+| **HBM / GPU memory** | The GPU's main memory, where the weights and the KV cache live | The pantry shelf |
+| **Block** | A small fixed piece of KV cache memory, 16 tokens by default | One page of a notebook |
+| **PagedAttention** | Storing each KV cache in small blocks anywhere in memory, with a table that says where each block is | Loose notebook pages in a binder, with an index card |
+| **Step (iteration)** | One run of the model that makes one new token for every running request | One "tick" of the kitchen clock |
+| **Continuous batching** | Deciding again at every step which requests run, so a finished request leaves at once and a new one joins | A free stove takes the next order now |
+| **Token budget** | The most tokens the engine handles in one step (`--max-num-batched-tokens`) | How many lines all cooks can write in one tick |
+| **Chunked prefill** | Splitting a long prompt into pieces that fit the token budget | Reading a long order slip a few lines per tick |
+| **Prefix caching** | Keeping the KV cache of a prompt start, and reusing it when a new prompt starts with the same tokens | Photocopying the first pages of a notebook that every guest needs |
+| **Hash** | A short fingerprint computed from data. The same data always gives the same fingerprint | A barcode on each notebook page |
+| **Preemption** | Taking memory away from a running request when the KV cache is full | Throwing away one notebook and putting that order back in line |
+| **Scheduler** | The part that picks, each step, which requests run and how many tokens each gets | The head chef with the order board |
+| **`/metrics`** | A web page where vLLM prints live numbers for monitoring tools | The kitchen's scoreboard on the wall |
+
+---
+
+## What you will be able to do
 
 * Draw the vLLM V1 architecture from memory and say which part decides what.
 * Explain PagedAttention with the OS paging analogy, and give the paper's waste numbers.
@@ -12,11 +49,11 @@
 
 ---
 
-## Why a whole page on one engine
+## Why a whole lesson on one engine
 
 vLLM is the engine that most of the industry starts from. Many GPU clouds, inference startups and internal platforms run it, or run a fork of it. Its ideas (paged KV cache, continuous batching, prefix caching) are now standard in SGLang, TensorRT-LLM and llama.cpp too. So when you understand vLLM, you understand the vocabulary of the whole field.
 
-There is a second reason. Interviewers for inference roles ask "what happens inside vLLM when a request arrives?" more than almost any other question. A strong answer names the parts, the per-step loop, and one knob with its trade-off. This page gives you that answer, and the labs give you numbers to back it.
+There is a second reason. Interviewers for inference roles ask "what happens inside vLLM when a request arrives?" more than almost any other question. A strong answer names the parts, the per-step loop, and one knob with its trade-off. This lesson gives you that answer, and the labs give you numbers to back it.
 
 > 🙋 **Question:** *"I use Claude and Codex every day. Do they run vLLM?"*
 >
@@ -26,19 +63,25 @@ There is a second reason. Interviewers for inference roles ask "what happens ins
 
 ## 1. The architecture tour (V1 engine)
 
+### Picture it
+
+Think of vLLM as Kettle's kitchen. A front desk takes each order and brings the food back. A head chef stands at an order board and decides, every few milliseconds, which orders the cooks work on next. A clerk hands out notebook pages. The cooks at the stoves (the GPU) do the real cooking. Each person has one job, and nobody waits for anybody else's paperwork.
+
 ![vLLM V1 architecture](../assets/boards/inference/inf-vllm-architecture.png)
 
-In early 2025 vLLM released a rewrite of its core called **V1**. V1 is now the only engine in current releases, so this page describes V1. The older design (V0) appears in old blog posts and old flags. If a tutorial mentions `--swap-space` or "prefill phase vs decode phase scheduler", it describes V0.
+### How it works
+
+In early 2025 vLLM released a rewrite of its core called **V1**. V1 is now the only engine in current releases, so this lesson describes V1. The older design (V0) appears in old blog posts and old flags. If a tutorial mentions `--swap-space` or "prefill phase vs decode phase scheduler", it describes V0.
 
 A request moves through five parts. Each part has one job.
 
 | Part | Where it runs | Its one job | Kitchen version |
 |---|---|---|---|
-| **API server** | process 1 (CPU) | Receive HTTP, apply the chat template, tokenize, stream tokens back | the front desk takes the order and brings the food |
+| **API server** | process 1 (CPU) | Receive HTTP, apply the chat template, tokenize (cut the text into tokens), stream tokens back | the front desk takes the order and brings the food |
 | **EngineCore** | process 2 (CPU) | Run the busy loop: schedule, execute, update | the head chef with the order board |
 | **Scheduler** | inside EngineCore | Each step, pick which requests run and how many tokens each gets | the head chef decides who cooks what this minute |
 | **KV cache manager** | inside EngineCore | Give out and take back KV cache blocks, keep the prefix-cache hash table | the clerk who hands out notebook pages |
-| **Worker + model runner** | one process per GPU | Build the input batch, run the forward pass, sample the next token | the cooks at the stoves |
+| **Worker + model runner** | one process per GPU | Build the input batch, run the forward pass (one full run of the model), sample (pick) the next token | the cooks at the stoves |
 
 ### The busy loop
 
@@ -72,13 +115,13 @@ The API server and the EngineCore are separate processes. They talk over ZeroMQ 
 
 ## 2. PagedAttention: the KV cache in pages
 
-### The problem: reserved notebooks
+### Picture it: reserved notebooks
 
-Recall the analogy from the intro notes: each user has a **notebook** (their KV cache). Every token the user sends or the model writes adds a line to the notebook. The notebook must stay in the pantry (GPU memory, HBM) for the whole conversation.
+This was Kettle Help's first problem on the old server. Recall the analogy from the intro notes: each user has a **notebook** (their KV cache). Every token the user sends or the model writes adds a line to the notebook. The notebook must stay in the pantry (GPU memory, HBM) for the whole conversation.
 
 Before vLLM, serving systems gave each request one **contiguous** (unbroken) region of memory. The region had to be big enough for the longest possible conversation, so the system reserved `max_model_len` slots up front. Most conversations are much shorter than the maximum.
 
-Here is the waste for one real model. Llama-3.1-8B stores 128 KiB of KV cache per token in BF16 (see [KV Cache Math](kv-cache.md)):
+Here is the waste for one real model. Llama-3.1-8B stores 128 KiB of KV cache per token in BF16 (a 16-bit number format, 2 bytes per value; see [KV Cache Math](kv-cache.md)):
 
 ```text
 KV per token   = 2 (K and V) x 32 layers x 8 KV heads x 128 head_dim x 2 bytes
@@ -88,9 +131,9 @@ Request actually uses 600 tokens   =   600 x 128 KiB =  75 MiB
 Waste for this request             = 1 - 600/4096    = 85%
 ```
 
-The PagedAttention paper (Kwon et al., SOSP 2023) measured this in real systems. Only **20.4% to 38.2%** of the KV cache memory held real token states. So **60-80% of the KV cache memory was wasted**: reserved space, internal fragmentation and external fragmentation (free gaps too small to use).
+The PagedAttention paper (Kwon et al., SOSP 2023) measured this in real systems. Only **20.4% to 38.2%** of the KV cache memory held real token states. So **60-80% of the KV cache memory was wasted**: reserved space, internal fragmentation (empty space inside a region that one request owns) and external fragmentation (free gaps between regions, too small to use).
 
-### The fix: pages, like an operating system
+### How it works: pages, like an operating system
 
 ![PagedAttention](../assets/boards/inference/inf-vllm-paged-attention.png)
 
@@ -106,7 +149,7 @@ PagedAttention applies this to the KV cache:
 | page table | **block table** (logical block number -> physical block ID) |
 | physical RAM | the KV cache region of GPU memory |
 | allocate on page fault | allocate a new block when the last block is full |
-| shared pages (fork) | shared blocks (same prefix, parallel samples) with a reference count |
+| shared pages (fork) | shared blocks (same prefix, parallel samples) with a reference count (how many requests use the block now) |
 
 The attention kernel was changed so it reads K and V through the block table. The blocks of one request do not need to sit next to each other.
 
@@ -119,7 +162,7 @@ Waste = 8 slots / 608 = 1.3%
 
 The paper reports **under 4% waste** in practice. With the same GPU memory, vLLM fits 2-4 times more requests in a batch. The paper measured 2-4x throughput compared with FasterTransformer and Orca at the same latency. The original vLLM blog (June 2023) reported up to 24x throughput compared with plain Hugging Face Transformers.
 
-### What one block costs in bytes
+### The numbers: what one block costs in bytes
 
 | Model | KV per token (BF16) | One 16-token block |
 |---|---|---|
@@ -178,15 +221,17 @@ same memory fits 5.7x more requests with paging
 
 ## 3. Continuous batching: schedule every step
 
-### Static batching and its idle slots
+### Picture it: static batching and its idle slots
+
+This was Kettle Help's second problem. Picture a restaurant that seats a whole table, and seats the next table only when every guest at the first table has finished dessert. A guest who only wanted coffee sits there for an hour.
 
 ![Static vs continuous batching](../assets/boards/inference/inf-vllm-continuous-batching.png)
 
 Early serving systems used **static batching** (also called request-level batching). The server collects, for example, 4 requests. It runs them together until **all four** are done. Then it takes the next 4.
 
-Output lengths differ a lot. In a customer-support bot, "What are your opening hours?" gets a 20-token answer. "Explain the refund policy for damaged items shipped abroad" gets 400 tokens. With static batching, the short answer is done after 20 steps, but its slot stays idle for 380 more steps. New requests wait in the queue while the GPU has free capacity.
+Output lengths differ a lot. In a customer-support bot like Kettle Help, "What are your opening hours?" gets a 20-token answer. "Explain the refund policy for damaged items shipped abroad" gets 400 tokens. With static batching, the short answer is done after 20 steps, but its slot stays idle for 380 more steps. New requests wait in the queue while the GPU has free capacity.
 
-### Iteration-level scheduling (Orca)
+### How it works: iteration-level scheduling (Orca)
 
 The Orca paper (Yu et al., OSDI 2022) changed one thing: the scheduler decides the batch **every step** (every iteration), not every request. When a request finishes, its slot is free at the next step. A waiting request joins at once. Orca reported up to 36.9x throughput compared with NVIDIA FasterTransformer on GPT-3 175B at the same latency.
 
@@ -194,7 +239,7 @@ vLLM calls this **continuous batching**. In the board above, the same 8 requests
 
 Orca also introduced **selective batching**. Most layers (the matrix multiplications) do not care which request a token belongs to, so the engine flattens all tokens of all requests into one long list. Only attention needs to know the request, because each token attends to its own request's KV cache. PagedAttention makes that easy: each token carries its block table.
 
-### Black Friday example
+### In real products: the Black Friday example
 
 Picture a customer-support bot for an online shop on Black Friday (the dinner rush). Traffic jumps from 5 to 200 concurrent chats.
 
@@ -207,7 +252,13 @@ The batch size changes every step, and that is normal. The number of running req
 
 ## 4. The scheduler: one token budget per step
 
+### Picture it
+
+The head chef has a fixed number of lines that all cooks together can write in one tick of the clock. Every guest who is already eating (in decode) needs only 1 line. A guest with a long new order slip (a prompt in prefill) needs many lines. The head chef serves the eating guests first, then gives the rest of the lines to the new order slips.
+
 ![Token budget per step](../assets/boards/inference/inf-vllm-token-budget.png)
+
+### How it works
 
 The V1 scheduler has a simple model. It does not have a "prefill phase" and a "decode phase". Each request has two numbers:
 
@@ -224,7 +275,9 @@ The rules, in order:
 4. For each request, ask the KV cache manager for enough blocks. If there are no free blocks, preempt (section 7).
 5. Stop when the budget is used, the sequence limit is reached, or there are no more requests.
 
-Worked example. The budget is 2,048. There are 200 chats in decode, and a 7,000-token prompt arrives (for example, a Claude Code-style agent sends a big repo context to your server).
+### The numbers
+
+Worked example. The budget is 2,048. There are 200 chats in decode, and a 7,000-token prompt arrives (for example, a Claude Code-style agent such as Kettle Agent sends a big repo context to your server).
 
 ```text
 Step 1: 200 decode tokens + 1,848 prompt tokens = 2,048   (prompt: 1,848 / 7,000 done)
@@ -239,9 +292,17 @@ The long prompt gets its first token after 4 steps. The 200 chats get a token ev
 
 ## 5. Chunked prefill: why it protects ITL
 
+### Picture it
+
+A guest hands the kitchen a 7,000-line order slip in the middle of the dinner rush. If the cooks read the whole slip before they do anything else, 200 other guests wait with empty plates. If the cooks read the slip in pieces between the other dishes, every guest keeps getting food, and the long order is only a little later. The bottom half of the token budget board above shows the first case. The top half shows the second case.
+
+### How it works
+
 The example above **is** chunked prefill: a long prompt is split into chunks that fit the token budget. In V1, chunked prefill is on by default whenever possible.
 
 Without chunking, the scheduler must put the whole 7,000-token prompt into one step. That step does much more work than a normal decode step, so it takes much longer. Every request in decode waits for it. Users see this as a pause in the stream: the text stops for a moment, then continues. This pause is an **ITL spike** (ITL = inter-token latency, the gap between two streamed tokens).
+
+### The numbers
 
 How long is the pause? Prefill work is about `2 x parameters x prompt tokens` floating-point operations (FLOPs):
 
@@ -258,6 +319,8 @@ On an L4, a 7,000-token prompt without chunking freezes every other stream for a
 >
 > No. A very small budget has three costs. First, long prompts need many steps, so TTFT for long prompts goes up. Second, each step has fixed overhead, so small steps waste a part of the GPU. Third, prefill with few tokens per step does not use the GPU's compute well. The vLLM docs say that smaller values (for example 2048) give better ITL. Larger values give better TTFT. Values above 8192 are good for pure throughput on small models with large GPUs. Pick by your SLO (service level objective, your latency target).
 
+### In real products
+
 Real-life mapping:
 
 | Product | What users feel | Budget direction |
@@ -273,23 +336,27 @@ The idea comes from the Sarathi-Serve paper (Agrawal et al., OSDI 2024), which c
 
 ## 6. Prefix caching: reuse blocks by hash
 
-### The idea
+### Picture it
+
+Every guest at Kettle's kitchen gets the same first ten pages in their notebook: the house rules and the menu. Without a cache, a cook writes those ten pages again for every guest. With a cache, the kitchen keeps one finished copy, and every new notebook starts from it. Kettle Agent has this exact shape: every turn starts with the same system prompt and tool list.
+
+![Prefix caching by chained block hashes](../assets/boards/inference/inf-vllm-prefix-hash.png)
 
 Many requests start with the same tokens. A coding agent sends the same system prompt and the same tool definitions on every turn. A RAG bot sends the same instructions before every question. Without caching, the engine computes K and V for those same tokens again and again. That is pure waste of prefill time.
 
 **Prefix caching** keeps the KV cache blocks of finished requests. When a new request starts with the same tokens, the engine reuses those blocks and skips their prefill. Only the new part of the prompt is computed.
 
-### How vLLM finds a match: block hashing
+### How it works: block hashing
 
-vLLM gives every **full** block a hash:
+vLLM gives every **full** block a hash (a short fingerprint of its content; the same content always gives the same fingerprint):
 
 ```text
 hash(block i) = H( hash(block i-1),  token IDs in block i,  extra keys )
 ```
 
 * `hash(block i-1)` chains the blocks. A block's hash depends on **every token before it**, not only on its own 16 tokens. So two blocks with the same 16 tokens but different history get different hashes. This is correct, because K and V of a token depend on all earlier tokens.
-* **Extra keys** are things that change K and V or must keep requests apart: the LoRA adapter, image hashes for multimodal input, and an optional `cache_salt` per request.
-* The hash algorithm is set with `--prefix-caching-hash-algo` (default `sha256`). The docs warn that non-cryptographic hashes raise collision risk in multi-tenant setups.
+* **Extra keys** are things that change K and V or must keep requests apart: the LoRA adapter (a small add-on file that changes how a model behaves), image hashes for multimodal input (images in the prompt), and an optional `cache_salt` per request.
+* The hash algorithm is set with `--prefix-caching-hash-algo` (default `sha256`). The docs warn that non-cryptographic hashes raise collision risk (two different blocks with the same fingerprint) in multi-tenant setups (many customers on one server).
 
 When a request arrives, the KV cache manager hashes its prompt block by block. It looks up each hash in a table. It stops at the first miss. All blocks before the miss are a **cache hit**: their K and V already exist.
 
@@ -306,6 +373,8 @@ Only full blocks are cached. If a shared prefix is 1,000 tokens long, 992 tokens
 A block whose reference count is zero (no running request uses it) is not deleted at once. It goes to a free queue in least-recently-used (LRU) order, and keeps its hash. If a new request needs it, it is "revived" from the queue at no cost. If the engine needs fresh blocks, it takes the oldest free block and drops its hash. So the cache costs nothing extra: it uses memory that is free anyway.
 
 In V1, prefix caching is on by default. Its overhead is very small, even when the hit rate is 0%.
+
+### In real products
 
 > 🙋 **Question:** *"Is this the same as Anthropic's prompt caching, where cached input costs about 10% of the normal price?"*
 >
@@ -325,14 +394,20 @@ Put stable content first, changing content last. This rule is the same for vLLM,
 
 ## 7. Preemption: when the pantry is full
 
-The KV cache grows by one token per request per decode step. The scheduler admits requests based on the blocks free **now**. It cannot know how long each answer will be. So at some point, running requests need a new block and there is none free. The engine must take memory from someone. This is **preemption**.
+### Picture it
+
+The KV cache grows by one token per request per decode step. The scheduler admits requests based on the blocks free **now**. It cannot know how long each answer will be. So at some point, running requests need a new block and there is none free. The engine must take memory from someone. This is **preemption** (taking memory away from a running request).
+
+![Preemption by recompute](../assets/boards/inference/inf-vllm-preemption.png)
+
+### How it works
 
 Two ways exist:
 
 | Mode | What happens | Cost |
 |---|---|---|
 | **Recompute** (V1 default) | Free all blocks of the newest running request. Put it back in the waiting queue. Later, prefill its prompt **and** the tokens it already wrote, then continue. | Extra prefill work (GPU compute) |
-| **Swap** (V0 only) | Copy the request's blocks to CPU RAM over PCIe, copy them back later. | PCIe transfer time, CPU memory |
+| **Swap** (V0 only) | Copy the request's blocks to CPU RAM over PCIe (the link between the GPU card and the rest of the computer), copy them back later. | PCIe transfer time, CPU memory |
 
 V1 uses recompute. The vLLM docs say recompute has lower overhead in the V1 architecture, and the `--swap-space` option is gone. With prefix caching on, a recomputed request often hits its own old blocks if they are not yet evicted, so the recompute is cheaper than it looks.
 
@@ -346,17 +421,25 @@ The second is the counter `vllm:num_preemptions` (exposed as `vllm:num_preemptio
 
 Kitchen version: the pantry shelf for notebooks is full. The head chef takes the notebook of the newest order, throws it away, and puts that order back in the line. Later, a cook rewrites that notebook from the order slip. Nothing is lost, but work is done twice.
 
-### When it happens in real life
+### In real products: when it happens
 
 * **Long outputs that nobody planned for.** A reasoning model writes 8,000 "thinking" tokens per answer. Each request needs many more blocks than the scheduler expected.
 * **Too-high `--max-num-seqs` for the memory.** 256 slots, each growing, on a 24 GB GPU.
 * **A long-context burst.** Ten agents send 30k-token prompts at the same time.
 
-Occasional preemption is fine. Constant preemption means the server does work twice and throughput drops. The fixes, from the vLLM docs: give more memory to the KV cache, lower `--max-num-seqs` or `--max-num-batched-tokens`, or add GPUs (tensor or pipeline parallelism, see [Multi-GPU & Disaggregation](parallelism.md)). A gateway can also help: admission control stops new requests before the engine starts to thrash (see [The Inference Gateway](gateway.md)).
+Occasional preemption is fine. Constant preemption means the server does work twice and throughput drops. The fixes, from the vLLM docs: give more memory to the KV cache, lower `--max-num-seqs` or `--max-num-batched-tokens`, or add GPUs (tensor or pipeline parallelism, which split one model over several GPUs; see [Multi-GPU & Disaggregation](parallelism.md)). A gateway can also help: admission control stops new requests before the engine starts to thrash (see [The Inference Gateway](gateway.md)).
 
 ---
 
 ## 8. The knobs, and what each one trades
+
+### Picture it
+
+A knob is a setting you give `vllm serve` at startup. Each knob moves one trade-off, like the dials on a kitchen oven: more heat cooks faster but can burn the food. The most important knob decides how the pantry is shared between the recipe book (weights) and the notebooks (KV cache).
+
+![Where the GPU memory goes on an L4](../assets/boards/inference/inf-vllm-memory-budget.png)
+
+### How it works
 
 These are the flags you will turn most. Each one moves a trade-off. Check `vllm serve --help` for your version, because defaults change between releases.
 
@@ -384,6 +467,8 @@ KV cache memory ≈ total GPU memory x utilization
                   - activation peak (measured with a dummy run)
                   - CUDA graph memory
 ```
+
+### The numbers
 
 Worked example. Qwen2.5-7B-Instruct on an NVIDIA L4 (24 GB, about 22.5 GiB usable), `--gpu-memory-utilization 0.9`:
 
@@ -493,7 +578,9 @@ On an RTX 4090 the numbers are a little higher, because it has slightly more usa
 
 ## 10. Reading `/metrics`
 
-vLLM exposes Prometheus metrics at `http://<host>:8000/metrics`. Prometheus is a tool that scrapes (reads) such endpoints every few seconds and stores the values as time series. Grafana draws them. You will build the full dashboard in [Observability for Inference](observability.md). Here you learn to read the raw text.
+vLLM exposes Prometheus metrics at `http://<host>:8000/metrics`. Prometheus is a tool that scrapes (reads) such endpoints every few seconds and stores the values as time series. Grafana draws them.
+
+The metrics come in three types. A **gauge** is a value that goes up and down, like a thermometer. A **counter** only goes up, like the odometer in a car. A **histogram** counts values in ranges (buckets), so you can compute percentiles such as p99 (the value that 99% of requests are below). You will build the full dashboard in [Observability for Inference](observability.md). Here you learn to read the raw text.
 
 The metrics you will use most (names from the vLLM docs, current V1):
 
@@ -580,7 +667,7 @@ Run it with `python watch_metrics.py`. You use it in every lab below.
 
 ## 11. Labs: turn each knob and see the effect
 
-All labs use the same rented GPU as above. Write every number in your results table (template at the end of this page). Each lab needs only a server restart with one changed flag.
+All labs use the same rented GPU as above. Write every number in your results table (template in **Build it**, at the end of this lesson). Each lab needs only a server restart with one changed flag.
 
 ### 🧪 Try it yourself: `--max-num-seqs` and the waiting queue
 
@@ -784,6 +871,70 @@ What changes when vLLM runs real traffic, not a lab:
 
 ---
 
+## How the story ends
+
+You move Kettle Help to vLLM on one L4 with Qwen2.5-7B-Instruct, and you walk the CTO through the result, one problem at a time.
+
+**Problem 1, the empty reserved memory, is gone.** PagedAttention gives out 16-token blocks only when a chat needs them. A 600-token chat now uses 38 blocks, and the waste is 1.3%, not 85%. The paper's numbers say the same at scale: from 60-80% waste down to under 4%.
+
+**Problem 2, the wait for the slowest answer, is gone.** Continuous batching decides the batch at every step. When "What are your opening hours?" is answered, its slot takes the next customer at the next step. On the board in section 3, the same 8 requests finish in 11 steps instead of 14, and real traffic gains more.
+
+**You tune it for Kettle Help.** You pick each knob from a symptom, and you prove it with a number:
+
+```bash
+vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-batched-tokens 2048 \
+  --max-num-seqs 64
+```
+
+* `--gpu-memory-utilization 0.90`: the startup log shows about 85,000 tokens of KV cache and about 10.4x concurrency for 8,192-token chats. At 0.70 the server does not start.
+* `--max-num-batched-tokens 2048`: a chat workload, so you protect ITL. A long prompt takes a few more steps of TTFT, but the 200 other streams do not freeze.
+* `--max-num-seqs 64`: total throughput is much better than with 8, at a small TPOT cost per customer.
+* Prefix caching stays on (the V1 default). Every Kettle Help prompt starts with the same support policy, so later requests skip that prefill: about 40-80 ms TTFT instead of about 700-1000 ms on an L4 for a 4,000-token prefix.
+
+**You can read the dashboard.** You watch four numbers: `num_requests_waiting` (is there a queue?), `kv_cache_usage_perc` (is memory full?), the `num_preemptions` rate (is it thrashing?), and TTFT/ITL p99 (do customers feel it?). When a number moves, you know which part of the kitchen to look at.
+
+The next ask is already waiting. Kettle Agent needs tool calls that are always valid JSON, and a customer wants Kettle on laptops with no cloud. That is [Lesson 6](sglang-and-local.md).
+
+---
+
+## 🛠️ Build it
+
+This lesson is half of the Part 2 project. The other half is the agent workload comparison in [Lab: Agent Workloads & Prefix Caching](agent-workloads.md). Record every lab in one table, in your benchmark repo:
+
+```text
+results/vllm-knobs.md
+| date | GPU | vLLM version | model | flag changed | value | KV cache tokens | max conc. | out tok/s | TTFT p50/p99 (ms) | ITL p50/p99 (ms) | preemptions | prefix hit % |
+|------|-----|--------------|-------|--------------|-------|-----------------|-----------|-----------|-------------------|------------------|-------------|--------------|
+```
+
+Charts to draw (one claim, one chart):
+
+1. **`gpu-memory-utilization` vs KV cache tokens:** a line, from the startup logs. Shows the linear relation.
+2. **`max-num-seqs` vs throughput and TPOT:** two lines on one x-axis. Shows the throughput vs per-user-speed trade-off.
+3. **`max-num-batched-tokens` vs chat ITL p99 and long-prompt TTFT:** two lines that cross. Shows that the budget moves latency between two user groups.
+4. **Prefix caching on vs off:** TTFT bars for request 1 and requests 2-4.
+
+Suggested repo layout:
+
+```text
+inference-bench/
+  README.md              # hardware, versions, how to reproduce
+  scripts/
+    watch_metrics.py
+    itl_probe.py
+    prefix_ttft.py
+    run_knob_sweep.sh    # restarts vllm serve with each flag value, runs vllm bench serve
+  results/
+    vllm-knobs.md
+    raw/                 # --save-result JSON files from vllm bench serve
+  charts/
+```
+
+---
+
 ## ✅ Check yourself
 
 1. Name the two processes in vLLM V1 and the job of each.
@@ -840,41 +991,6 @@ Give the KV cache more memory (higher or unset `--gpu-memory-utilization`, `--kv
 * "Prefix cache hit rate dropped from 80% to 10% after a release. What do you check?" A changed prompt template (timestamp or ID at the start, reordered tools), a new routing policy, or more memory pressure (evictions).
 
 **Strong answer shape:** name the mechanism, give one number, give the trade-off, say how you would measure it. Example: "Chunked prefill caps each step at `max_num_batched_tokens`, for example 2,048 tokens, with decodes first. That keeps ITL p99 flat when a 10k-token prompt arrives, at the cost of a few more steps of TTFT for that prompt. I would prove it with `vllm:inter_token_latency_seconds` p99 before and after, under a mixed workload."
-
----
-
-## 📏 Deliverable / write the number down
-
-This page is half of the Week 3-4 deliverable. The other half is the agent workload comparison in [Lab: Agent Workloads & Prefix Caching](agent-workloads.md). Record every lab in one table, in your benchmark repo:
-
-```text
-results/vllm-knobs.md
-| date | GPU | vLLM version | model | flag changed | value | KV cache tokens | max conc. | out tok/s | TTFT p50/p99 (ms) | ITL p50/p99 (ms) | preemptions | prefix hit % |
-|------|-----|--------------|-------|--------------|-------|-----------------|-----------|-----------|-------------------|------------------|-------------|--------------|
-```
-
-Charts to draw (one claim, one chart):
-
-1. **`gpu-memory-utilization` vs KV cache tokens:** a line, from the startup logs. Shows the linear relation.
-2. **`max-num-seqs` vs throughput and TPOT:** two lines on one x-axis. Shows the throughput vs per-user-speed trade-off.
-3. **`max-num-batched-tokens` vs chat ITL p99 and long-prompt TTFT:** two lines that cross. Shows that the budget moves latency between two user groups.
-4. **Prefix caching on vs off:** TTFT bars for request 1 and requests 2-4.
-
-Suggested repo layout:
-
-```text
-inference-bench/
-  README.md              # hardware, versions, how to reproduce
-  scripts/
-    watch_metrics.py
-    itl_probe.py
-    prefix_ttft.py
-    run_knob_sweep.sh    # restarts vllm serve with each flag value, runs vllm bench serve
-  results/
-    vllm-knobs.md
-    raw/                 # --save-result JSON files from vllm bench serve
-  charts/
-```
 
 ---
 

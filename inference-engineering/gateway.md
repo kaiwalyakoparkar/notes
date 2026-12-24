@@ -1,8 +1,50 @@
-# The Inference Gateway
+# Lesson 11: The Inference Gateway
 
-> **Back to:** [Latency & Cost Metrics](metrics.md) defines TTFT, TPOT and goodput. [KV Cache Math](kv-cache.md) shows why a cached prefix saves GPU time. [vLLM Deep Dive](vllm.md) shows the queue and the scheduler inside one engine. The intro version of this page is the L2/L3 part of [Inference Engineering](../ai-engineering/inference.md).
+**Part 4: Running it in production** · about 6 hours (3 h reading, 3 h labs) · [previous lesson](kernels.md) · [next lesson](observability.md)
 
-**Week 7-8** · approx 6 hours (3 h reading, 3 h labs) · after this page you can:
+> **Builds on:** [Lesson 1: Latency & Cost Metrics](metrics.md) defines TTFT, TPOT and goodput. [Lesson 2: KV Cache Math](kv-cache.md) shows why a cached prefix saves GPU time. [Lesson 5: vLLM Deep Dive](vllm.md) shows the queue and the scheduler inside one engine. The intro version of this lesson is the L2/L3 part of [Inference Engineering](../ai-engineering/inference.md).
+
+---
+
+## The story
+
+Kettle Help answers shoppers for many online shops. Each shop is a **tenant**: one customer account with its own API key, its own system prompt and its own bill. Black Friday is one week away. The CEO asks you one question: *"Will we survive the night?"*
+
+You replay a rush against the fleet in a load test. Three things break at the same time:
+
+1. **The rush is faster than new GPUs.** Traffic climbs in about 90 seconds. A new GPU replica (one more copy of the model on one more GPU) needs 5-15 minutes to start. For those minutes, the queue grows and the time to the first word climbs.
+2. **One big tenant eats the kitchen.** One shop sends 80-page contracts to summarise. The request limit counts each one as "1 request", but each one costs the GPUs as much work as approx 43 normal questions.
+3. **Round-robin scatters the notebooks.** The router sends request 1 to replica 1, request 2 to replica 2, and so on. Every replica must keep the system prompt of every shop in its KV cache, the shelf is too small, and the prefix cache hit rate falls.
+
+![Black Friday at Kettle Help: three problems at once](../assets/boards/inference/inf-gateway-story.png)
+
+You already know how to fix problems like these. You work with API gateways every day: rate limits, quotas, routing and retries. This lesson adapts those tools to LLM traffic. At the end, you walk through the real Black Friday night, control by control.
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Gateway | The service in front of the model servers. Every request passes through it | The host at the restaurant door |
+| Tenant | One customer account with its own key, limits and bill | One restaurant group with a booking account |
+| Replica | One full copy of the model on its own GPU(s) | One more kitchen with the same recipe book |
+| Token rate limit | A limit on tokens per minute, not on requests per minute | A limit on kilos of food, not on number of plates |
+| Quota and budget | A limit over days or months, in tokens or in dollars | A monthly allowance |
+| Round-robin | Send each request to the next replica in turn | Deal cards around the table |
+| Least-loaded routing | Send each request to the replica with the least work now | Send the guest to the kitchen with the shortest line |
+| Prefix-aware routing | Send each request to the replica that already holds the start of its prompt in its KV cache | Send the guest to the kitchen that already has their notebook open |
+| Session affinity | Send all turns of one conversation to the same replica | Seat a returning guest at the same table |
+| Admission control | Refuse a request at the door when the fleet cannot serve it in time | "Full tonight. Come back in 5 minutes." |
+| Load shedding | Refuse the least important traffic first when the fleet is full | Close the takeaway counter, keep the dining room open |
+| Autoscaling | Add or remove replicas when demand changes | Call in more chefs for the rush |
+| Cold start | The minutes a new replica needs before it can serve | The time a new chef needs to arrive and wash hands |
+| SLO | The latency promise, for example "95% of first words within 1 s" | The promise on the menu: "served within 10 minutes" |
+| TTFT | Time from sending the request to the first word of the answer | Time from ordering to the first dish |
+| Prefix cache hit rate | The share of prompt tokens the engine did not need to compute again | How often the guest's notebook was already open |
+| Semantic cache | Return a stored answer when a new question means the same as an old one | The host answers "what time do you close?" from memory |
+| Goodput | Requests per second that finish inside the SLO (the latency promise) | Meals served hot, not meals served |
+| Fallback | Send the request somewhere else when the first choice fails | Call the caterer across town |
+
+## What you will be able to do
 
 * Explain what changes when an API gateway carries LLM traffic, and why request-based limits fail.
 * Pick a routing strategy (round-robin, least-loaded, prefix-aware, session affinity) and prove the choice with numbers.
@@ -12,13 +54,13 @@
 
 ---
 
-## Why this page is your unfair advantage
+## Why this lesson is your unfair advantage
 
-Most inference engineers come from ML. They know kernels and the KV cache, but they never ran a gateway at scale. You work at an API-gateway company. Rate limits, policies, routing, quotas and retries are your daily tools. This page connects those tools to GPU serving.
+Most inference engineers come from ML. They know kernels and the KV cache, but they never ran a gateway at scale. You work at an API-gateway company. Rate limits, policies, routing, quotas and retries are your daily tools. This lesson connects those tools to GPU serving.
 
-The gateway is the **front door of the kitchen**. The chefs (GPU cores) and the pantry (HBM) live inside the engine. The gateway decides which order goes to which kitchen, which order waits, and which order the host refuses at the door. A good front door can double the useful output of the same GPUs, because it sends orders to the kitchen that already has the ingredients out.
+**Picture it.** The gateway is the **front door of the kitchen**. The chefs (GPU cores) and the pantry (HBM, the GPU's main memory) live inside the engine. The gateway decides which order goes to which kitchen, which order waits, and which order the host refuses at the door. A good front door can double the useful output of the same GPUs, because it sends orders to the kitchen that already has the ingredients out.
 
-Real companies sell exactly this layer:
+**In real products.** Real companies sell exactly this layer:
 
 | Product or project | What it does at the gateway |
 |---|---|
@@ -33,7 +75,9 @@ Real companies sell exactly this layer:
 
 ## What changes when the traffic is LLM traffic
 
-A REST API request costs about the same every time. A `GET /orders/42` takes 5 ms and some CPU. An LLM request can cost 1 token or 1 million tokens. This one fact changes every gateway control.
+**Picture it.** At a normal restaurant door, every guest orders a sandwich. Counting guests is a good way to count work. At an LLM door, one guest orders a sandwich and the next guest orders a wedding banquet for 200 people. Counting guests now tells you almost nothing about how busy the kitchen will be.
+
+**How it works.** A REST API request costs about the same every time. A `GET /orders/42` takes 5 ms and some CPU. An LLM request can cost 1 token or 1 million tokens. This one fact changes every gateway control.
 
 | Property | Normal REST API | LLM API |
 |---|---|---|
@@ -66,7 +110,7 @@ Prefill work grows with input tokens. Decode work grows with output tokens. Requ
 
 ### Long-lived streaming connections
 
-ChatGPT and Claude stream tokens because a 500-token answer at 50 tokens/s takes 10 s. Nobody wants to look at a blank screen for 10 s. Streaming uses Server-Sent Events (SSE): one HTTP response that stays open and sends one small `data:` line per token or group of tokens.
+ChatGPT and Claude stream tokens because a 500-token answer at 50 tokens/s takes 10 s. Nobody wants to look at a blank screen for 10 s. Streaming uses Server-Sent Events (SSE, a way for the server to keep sending small messages on one open HTTP response): one HTTP response that stays open and sends one small `data:` line per token or group of tokens.
 
 For the gateway, this means:
 
@@ -77,15 +121,17 @@ For the gateway, this means:
 
 ### Model fallbacks are not simple retries
 
-A REST retry sends the same call to another copy of the same service. An LLM fallback often sends the call to a *different model*: a bigger model, another provider, or a cloud model instead of a local one. The answer changes in quality, latency and price. Your local0 project already does this: the local Qwen3 returns HTTP 424 and the gateway sends the question to a cloud model. This page treats that pattern in [Cloud escalation and fallback](#cloud-escalation-and-fallback).
+A REST retry sends the same call to another copy of the same service. An LLM fallback often sends the call to a *different model*: a bigger model, another provider, or a cloud model instead of a local one. The answer changes in quality, latency and price. Your local0 project already does this: the local Qwen3 returns HTTP 424 and the gateway sends the question to a cloud model. This lesson treats that pattern in [Cloud escalation and fallback](#cloud-escalation-and-fallback).
 
 ---
 
 ## The request path through an inference gateway
 
+**Picture it.** Before a guest reaches a chef, the host checks the booking, the budget and the waiting list. Cheap questions come first ("do you have a booking?"). The expensive work, cooking, comes last.
+
 ![The controls on the request path](../assets/boards/inference/inf-gateway-request-path.png)
 
-Each request passes these controls, in this order. The order matters: put cheap checks first and expensive work last.
+**How it works.** Each request passes these controls, in this order. The order matters: put cheap checks first and expensive work last.
 
 1. **Authenticate** the API key or token. Find the tenant, the tier and the budget.
 2. **Request-rate guard** (requests per second). This is cheap protection against floods and bugs.
@@ -103,7 +149,9 @@ The autoscaler is not on the request path. It reads metrics from the engines and
 
 ## Routing strategies
 
-The router picks one replica for each request. In a normal API, any healthy replica gives the same result at the same cost. In LLM serving, the same request can cost 10x more on the wrong replica, because only some replicas hold its prefix in their KV cache.
+**Picture it.** Each kitchen keeps a few guest notebooks open on its shelf (the KV cache). A guest who goes to a kitchen that already has their notebook open sits down and eats fast. A guest who goes to any other kitchen must wait while the chef writes the notebook again from page 1. That rewrite is prefill work. Routing decides how often it happens.
+
+**How it works.** The router picks one replica for each request. In a normal API, any healthy replica gives the same result at the same cost. In LLM serving, the same request can cost 10x more on the wrong replica, because only some replicas hold its prefix in their KV cache.
 
 ![Routing strategies compared](../assets/boards/inference/inf-gateway-routing.png)
 
@@ -266,7 +314,11 @@ prefix_aware_bounded           88%         10.9           1.00
 
 ## Token-based rate limits, quotas and dollar budgets
 
-You already know the token bucket from request rate limiting. For LLM traffic, the bucket holds **tokens**, not requests. The difficulty: at admission you know the input tokens, but not the output tokens.
+**Picture it.** A hotel takes a deposit when you check in. It does not know what you will order from room service, so it holds enough for a big order. When you leave, it charges what you really ordered and gives back the rest. A token bucket at an LLM gateway works the same way: it holds the worst case, then gives back the change.
+
+![A token bucket: hold the worst case, give back the change](../assets/boards/inference/inf-gateway-token-bucket.png)
+
+**How it works.** You already know the token bucket from request rate limiting. For LLM traffic, the bucket holds **tokens**, not requests. The difficulty: at admission (the moment the gateway lets a request in) you know the input tokens, but not the output tokens.
 
 The standard pattern is **reserve, then settle**:
 
@@ -372,7 +424,11 @@ call 5: 429 Too Many Requests, Retry-After: 24.0 s (level 2,000)
 
 ## Admission control and load shedding
 
-Admission control decides, at the door, if the fleet can serve a request within its SLO. If not, the gateway refuses it at once. This feels harsh. It is the kindest choice under overload.
+**Picture it.** On a full night, a good host says "we are full, come back in 5 minutes" at the door. A bad host lets everyone in. The line fills the room, food gets cold, guests leave angry, and the kitchen cooks meals for tables that are already empty.
+
+![A host at the door: queue forever vs admission control](../assets/boards/inference/inf-gateway-admission.png)
+
+**How it works.** Admission control decides, at the door, if the fleet can serve a request within its SLO. If not, the gateway refuses it at once. This feels harsh. It is the kindest choice under overload.
 
 ### Why "queue forever" fails
 
@@ -478,7 +534,11 @@ admission control               50.0       0    8399        0
 
 ## Autoscaling on the right signal
 
-You add replicas when demand grows. The hard parts for LLM serving are the **signal** and the **delay**.
+**Picture it.** You want to call in more chefs before the rush hurts. Two questions decide if that works. **What do you watch** to know you need more chefs? And **how long** does a new chef take to arrive? A manager who counts "how often a chef touched the stove" calls nobody, because the chefs always touch the stove. A manager who counts the guests at the door calls in help at the right time.
+
+![Which signal tells you to add a GPU?](../assets/boards/inference/inf-gateway-autoscale-signals.png)
+
+**How it works.** You add replicas when demand grows. The hard parts for LLM serving are the **signal** and the **delay**.
 
 ### CPU is the wrong signal
 
@@ -497,7 +557,7 @@ A practical setup: scale up on queue depth or KV use (fast, leading signals). Us
 
 ### A KEDA example
 
-KEDA reads a Prometheus query and drives the HPA of a Deployment. This `ScaledObject` scales a vLLM Deployment of Llama-3.1-8B between 2 and 8 replicas:
+KEDA (Kubernetes Event-Driven Autoscaling) reads a Prometheus query and drives the HPA (HorizontalPodAutoscaler, the Kubernetes part that changes the replica count) of a Deployment. This `ScaledObject` scales a vLLM Deployment of Llama-3.1-8B between 2 and 8 replicas:
 
 ```yaml
 apiVersion: keda.sh/v1alpha1
@@ -567,7 +627,9 @@ A traffic spike reaches its peak in 1-2 minutes. Reactive autoscaling alone is t
 
 ## SLO-aware goodput as the control target
 
-Every control on this page needs one target number. Throughput is the wrong one. A fleet can show high throughput while every user waits too long.
+**Picture it.** A kitchen that sends out 100 plates per hour, 60 of them cold, is not better than a kitchen that sends out 80 hot plates. Guests count the hot plates. Goodput counts the hot plates.
+
+**How it works.** Every control in this lesson needs one target number. Throughput is the wrong one. A fleet can show high throughput while every user waits too long.
 
 **Goodput** = requests per second that complete **within all SLOs**. For example, TTFT p95 < 1 s and TPOT p95 < 50 ms. See [Latency & Cost Metrics](metrics.md). The DistServe paper made this the main metric for LLM serving.
 
@@ -583,7 +645,9 @@ The middle row wins, although its throughput is not the highest. Write each cont
 
 ## Caching at the gateway: exact and semantic
 
-The gateway can skip the GPU completely for some requests. There are two kinds of gateway cache. Both are different from the prefix cache inside the engine.
+**Picture it.** On Black Friday, a hundred guests ask the host "what time do you close?". The host does not send each one to the kitchen. The host answers from memory. That is a gateway cache. The danger: a guest asks "what time does the *bar* close?", and the host gives the same answer because the question sounds similar.
+
+**How it works.** The gateway can skip the GPU completely for some requests. There are two kinds of gateway cache. Both are different from the prefix cache inside the engine.
 
 | Cache | Key | What it saves | Hit rate (approx) | Risk |
 |---|---|---|---|---|
@@ -605,7 +669,9 @@ For local0, the RAG retrieval already depends on the documents. A semantic cache
 
 ## Cloud escalation and fallback
 
-Fallback means: if the first choice cannot serve the request, try a second choice. For LLMs, the second choice is often a different model.
+**Picture it.** The restaurant has a contract with a big caterer across town. When the kitchen is full, or when a guest orders something the kitchen cannot cook, the host phones the caterer. The guest still gets a meal. It costs more, and it may taste different.
+
+**How it works.** Fallback means: if the first choice cannot serve the request, try a second choice. For LLMs, the second choice is often a different model.
 
 ### The local0 424 contract
 
@@ -636,9 +702,11 @@ Add a **circuit breaker** on each step. If step 1 fails 50% of calls in 30 s, sk
 
 ---
 
-## Worked scenario: the Black Friday rush
+## How the story ends: the Black Friday rush, control by control
 
-Take a real shape. An e-commerce company runs a customer-support bot on self-hosted Llama-3.1-8B-Instruct with vLLM on H100 80 GB GPUs. Sales open at 00:00 on Friday.
+Back to Kettle Help. You now have every control from this lesson. Here is how you use them, from the plan one week before to the review after the night.
+
+Kettle Help runs its customer-support bot on self-hosted Llama-3.1-8B-Instruct with vLLM on H100 80 GB GPUs. The shops it serves open their sales at 00:00 on Friday.
 
 **Normal traffic:** 5 requests/s. **Black Friday forecast:** 10x, so 50 requests/s for the first 2 hours. Each request has 1,500 input tokens (1,200 of them are the shared system prompt and tools) and approx 250 output tokens. SLO: TTFT p95 < 1 s, TPOT p95 < 50 ms.
 
@@ -696,6 +764,24 @@ cost                = 6 x approx $2.50/h = approx $15/h  (late 2026, check curre
 * Time with spill or 503s: approx 11 minutes, approx 15% of requests in that window. Action: pre-scale to 8, not 6, next year.
 * Cloud spill cost: 13 req/s x 660 s = approx 8,600 requests. Each is 1,500 input + 250 output tokens, approx $0.00825 at $3/$15 per 1M. Total approx $71. Two extra idle H100s for the whole week cost approx $840.
 * Prefix cache hit rate: 80%. Action: move the order-status tool definition out of the system prompt middle, so the prefix is identical for all intents.
+
+Look back at the three problems from the story. **The rush beat new GPUs:** the pre-scale at 23:00 and the cloud spill covered the 11-minute gap. **One big tenant ate the kitchen:** token limits per key, not request limits, kept each tenant inside its share. **Round-robin scattered the notebooks:** prefix-aware routing with a load bound held the cache hit rate at approx 80%. The CEO gets a one-page review with numbers, not a story about luck.
+
+---
+
+## 🛠️ Build it
+
+This lesson feeds the Part 4 project, the [local0 v2 router](capstone-router.md) in Lesson 14. Write these numbers into your repo before you move on:
+
+| Experiment | Number to record | Your value |
+|---|---|---|
+| `route_sim.py`, 4 strategies | cache hit %, prefill Mtok, max/mean load | |
+| `route_sim.py` with `CACHE_SLOTS = 40` | same three columns | |
+| `admission_sim.py` | goodput req/s with and without admission control | |
+| `admission_sim.py` at `arrival_rate=45` | goodput, both modes | |
+| Real vLLM, 2 replicas, round-robin vs session affinity (agent workload from [agent-workloads.md](agent-workloads.md)) | `vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total`, TTFT p50/p95 | |
+
+Chart to draw: **cache hit rate (y) vs routing strategy (x)**, with a second axis for max/mean load. One chart per claim.
 
 ---
 
@@ -768,22 +854,6 @@ A strong answer shape:
 4. **Name the scaling signal and the delay.** "Scale on queue depth and KV use. Cold start is minutes, so I keep a warm floor, pre-scale for known events and spill to a cloud model."
 5. **Give a number.** "In my simulation, bounded prefix routing kept 88% cache hits with even load, against 61% for round-robin."
 6. **Show the gateway background.** "This is the same pattern as API gateway rate limiting and circuit breaking, with tokens as the unit and the KV cache as state that makes routing matter."
-
----
-
-## 📏 Deliverable / write the number down
-
-This page feeds the Week 7-8 deliverable, the [local0 v2 router](capstone-router.md). Write these numbers into your repo before you move on:
-
-| Experiment | Number to record | Your value |
-|---|---|---|
-| `route_sim.py`, 4 strategies | cache hit %, prefill Mtok, max/mean load | |
-| `route_sim.py` with `CACHE_SLOTS = 40` | same three columns | |
-| `admission_sim.py` | goodput req/s with and without admission control | |
-| `admission_sim.py` at `arrival_rate=45` | goodput, both modes | |
-| Real vLLM, 2 replicas, round-robin vs session affinity (agent workload from [agent-workloads.md](agent-workloads.md)) | `vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total`, TTFT p50/p95 | |
-
-Chart to draw: **cache hit rate (y) vs routing strategy (x)**, with a second axis for max/mean load. One chart per claim.
 
 ---
 

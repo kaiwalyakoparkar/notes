@@ -1,8 +1,49 @@
-# FlashAttention, CUDA Graphs, torch.compile
+# Lesson 10: FlashAttention, CUDA Graphs, torch.compile
 
-> **Back to:** [Self-Attention](../ai-engineering/attention.md) showed what attention computes (Q, K, V, softmax). [GPU Basics & the Roofline](gpu-basics.md) showed HBM vs compute and arithmetic intensity. [vLLM Deep Dive](vllm.md) showed the engine loop that runs one model step at a time. This page looks one level lower: the **kernels** that a step is made of, and the three tricks that make them fast.
+**Part 3: Making it faster** · about 6 hours · [previous lesson](speculative-decoding.md) · [next lesson](gateway.md)
 
-**Week 6** · about 6 hours (3 days of 1 h learn + 1 h build) · after this page you can:
+> **You already know:** [Self-Attention](../ai-engineering/attention.md) showed what attention computes (Q, K, V, softmax). [Lesson 3: GPU Basics & the Roofline](gpu-basics.md) showed HBM vs compute and arithmetic intensity. [Lesson 5: vLLM Deep Dive](vllm.md) showed the engine loop that runs one model step at a time. This lesson looks one level lower: the **kernels** that a step is made of, and the three tricks that make them fast.
+
+---
+
+## The story
+
+Kettle has a third model that nobody talks about: a small router model (Qwen2.5-0.5B) that reads each incoming request and decides where it goes. It is tiny, it runs on an H100, and it is strangely slow. Its latency is worse than you expect from the Lesson 3 roofline.
+
+You capture a profiler trace (a timeline of everything the CPU and GPU did). It shows a row of tiny GPU kernels with white gaps between them. The GPU is busy only about 40% of the time. The weights of a 0.5B model take about 0.3 ms to read on an H100, but the step takes much longer. In the startup log you find the reason: `--enforce-eager`, left on from an old debug session.
+
+On the same day, Kettle Agent users complain that the first answer after they open a big repository takes too long. Kettle Agent sends 100k+ tokens of repo context. Standard attention for one layer at 128k tokens (32 heads, FP16) would need a score matrix of about 1.1 TB. Something must avoid that matrix, and you want to know what.
+
+The engine is not the problem this time. The problem is one level lower, in the kernels. This lesson teaches the three speed-ups that live there: CUDA graphs, torch.compile (fusion) and FlashAttention.
+
+![The profiler trace: an idle GPU and a slow long prompt](../assets/boards/inference/inf-kernels-story.png)
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Kernel | One function that runs on the GPU, started by one call from the CPU | One recipe card handed to the cooks |
+| Launch / launch overhead | The CPU work to start one kernel (about 5-10 µs from PyTorch) | The time to write a card and hand it over |
+| Launch-bound | The GPU waits for the CPU to send the next kernel | Cooks standing idle between cards |
+| HBM | The GPU's main memory: large but far from the compute units | The pantry |
+| SRAM (shared memory) | Small, very fast memory on the chip, next to the compute units | The kitchen counter |
+| Element-wise op | A simple operation on each value (add, multiply, GELU); almost no math, mostly memory traffic | Salting every plate, one by one |
+| Kernel fusion | Several operations combined in one kernel, so results stay on the counter | Several steps written on one card |
+| FlashAttention | An attention kernel that works in tiles on the counter and never stores the full score matrix | Cooking in small batches on the counter instead of filling the pantry with trays |
+| Online softmax | A way to compute softmax one tile at a time, with a running max and sum | Keeping a running tally as each tray arrives |
+| Attention backend | The attention kernel library that vLLM picks (FlashAttention, FlashInfer, Triton...) | Which specialist cook makes the sauce |
+| CUDA graph | A recording of a whole sequence of kernel launches, replayed with one call | A laminated card for the whole dinner service |
+| Capture / replay / padding | Record a graph once per batch size; replay it; fill a smaller batch up to the recorded size | Laminated cards for 8 and 16 guests; a party of 5 uses the card for 8 |
+| `--enforce-eager` | A vLLM flag that turns off CUDA graphs and torch.compile | Going back to hand-written cards for every step |
+| torch.compile | A PyTorch tool that turns your model code into fewer, faster kernels | A chef who rewrites the recipe book into fewer, smarter cards |
+| Graph break | A point where torch.compile can not follow the code and must split its work | A recipe step the chef can not read, so the card is cut in two |
+| Profiler trace | A timeline of every CPU call and GPU kernel | A security-camera recording of the kitchen |
+
+---
+
+## What you will be able to do
 
 * Say what a kernel is, what a launch costs, and why small-batch decode can be **launch-bound**.
 * Explain FlashAttention (tiling, SRAM, online softmax) and why it is exact and uses O(N) memory, not O(N²).
@@ -12,19 +53,23 @@
 
 ---
 
-## Real examples first
-
-* **Long context at all.** Claude Code can send 100k+ tokens of repo context. With standard attention, the score matrix for one layer at N = 131,072 tokens and 32 heads in FP16 is 32 × 131,072² × 2 bytes ≈ **1.1 TB**. No GPU has that. FlashAttention never stores it, so long-context prefill is possible.
-* **Every serving engine.** vLLM, SGLang and TensorRT-LLM all use FlashAttention-style kernels (FlashAttention, FlashInfer, or their own) for prefill, and paged variants for decode.
-* **vLLM startup.** When you run `vllm serve`, the log shows torch.compile time and a line like `Graph capturing finished in X secs, took Y GiB`. Those seconds and GiB are the price of CUDA graphs and torch.compile. The tokens/s you get afterwards is the payoff.
-* **Small, fast models.** A 0.5B-3B model (Cursor-style tab completion, a router model, local0's classifier) reads its weights in a fraction of a millisecond. The CPU's time to **launch** hundreds of kernels can be longer than the GPU work. CUDA graphs fix that.
-* **H100 vs A100.** FlashAttention-3 uses Hopper-only hardware features (asynchronous copies, warp specialization, FP8) and reaches about 740 TFLOPS in FP16 on an H100, about 75% of peak. Software written for the chip is part of why a new GPU generation is faster.
+## Why this lesson matters
 
 Kitchen version: a **kernel** is one recipe card the head chef hands to the cooks. Each card costs time to write and hand over. **Fusion** puts several steps on one card, so the cooks do not walk to the pantry between steps. **FlashAttention** is a recipe that keeps the work on the counter (SRAM) instead of on the pantry shelves (HBM). A **CUDA graph** is a laminated card for the whole dinner service: hand it over once, and the cooks repeat it.
 
+Each section below shows where a real product depends on the trick.
+
 ---
 
-## Part 1: What a kernel is
+## 1. What a kernel is
+
+### Picture it
+
+The head chef (the CPU) does not cook. The head chef writes recipe cards and hands them to the cooks (the GPU). The cooks follow one card, put the result back in the pantry, and wait for the next card. If each card says "salt one plate", the cooks finish in a moment and then stand idle while the next card is written.
+
+![Kernel launches vs CUDA graph](../assets/boards/inference/inf-kernels-launch.png)
+
+### How it works
 
 A **kernel** is one function that runs on the GPU, started by one **launch** from the CPU. The launch says which function to run and how many threads to use (a **grid** of thread **blocks**). All threads run the same code on different data. When the kernel ends, its results sit in HBM (GPU memory), and the next kernel reads them from there.
 
@@ -35,15 +80,15 @@ RMSNorm -> QKV matmul -> rotary embedding -> attention -> output matmul -> resid
 -> RMSNorm -> gate/up matmul -> SiLU x mul -> down matmul -> residual add
 ```
 
-A 32-layer model therefore runs about 300-500 kernels per decode step. In [GPU Programming](gpu-programming.md) you will look inside one kernel (threads, blocks, shared memory). Here, treat a kernel as a box with a launch cost, an HBM read, some math and an HBM write.
+A 32-layer model therefore runs about 300-500 kernels per decode step. In [Lesson 15: GPU Programming](gpu-programming.md) you will look inside one kernel (threads, blocks, shared memory). Here, treat a kernel as a box with a launch cost, an HBM read, some math and an HBM write.
 
 ### Launch overhead
 
 A launch is not free. From PyTorch in eager mode (one Python call per operation), each kernel costs roughly **5-10 µs of CPU time**: Python, PyTorch's dispatcher, and the CUDA driver. The raw driver launch is a few µs of that. If the kernel itself runs longer than the launch, the CPU stays ahead and the GPU is never idle. If the kernel is shorter, the GPU **waits** between kernels.
 
-![Kernel launches vs CUDA graph](../assets/boards/inference/inf-kernels-launch.png)
+### The numbers: is decode launch-bound?
 
-Worked example: is decode launch-bound? Assume about 12 kernels per layer and 5 µs per launch.
+Assume about 12 kernels per layer and 5 µs per launch.
 
 | Model, GPU, batch 1 | Weight read time (bytes ÷ bandwidth) | Kernels per step | Launch time per step | Launch-bound? |
 |---|---|---|---|---|
@@ -53,6 +98,10 @@ Worked example: is decode launch-bound? Assume about 12 kernels per layer and 5 
 | Llama-3.1-8B, L4 ~300 GB/s | ~54 ms | ~390 | ~2.0 ms | no |
 
 The faster the GPU and the smaller the model, the more the launches matter. At large batch the kernels themselves get longer (more tokens per kernel), so the overhead is hidden.
+
+### In real products
+
+* **Small, fast models.** A 0.5B-3B model (Cursor-style tab completion, a router model like Kettle's, local0's classifier) reads its weights in a fraction of a millisecond. The CPU's time to **launch** hundreds of kernels can be longer than the GPU work. CUDA graphs fix that.
 
 ### 🧪 Try it yourself: measure one launch, then remove it with a CUDA graph
 
@@ -99,18 +148,26 @@ Expected output shape: eager costs several µs per kernel (often 5-15 µs on Col
 **What to notice:**
 
 * The GPU work is identical in both runs. Only the CPU-side launch work changed.
-* A CUDA graph replays **fixed** work: the same kernels, the same tensor addresses, the same shapes. To run new input, you copy it into `static_x` and replay. This is why engines capture one graph per batch size (Part 4).
+* A CUDA graph replays **fixed** work: the same kernels, the same tensor addresses, the same shapes. To run new input, you copy it into `static_x` and replay. This is why engines capture one graph per batch size (section 4).
 * Change `torch.randn(1024)` to `torch.randn(50_000_000)`. Each kernel now takes much longer than a launch, and the speedup almost disappears. CUDA graphs help only when kernels are short.
 
 ---
 
-## Part 2: Kernel fusion
+## 2. Kernel fusion
+
+### Picture it
+
+Three cards say: "take the tray from the pantry, add bias, put it back", "take the tray, apply GELU, put it back", "take the tray, multiply, put it back". The cooks walk to the pantry three times for almost no cooking. One fused card says: "take the tray, add bias, apply GELU, multiply, put it back". One walk.
+
+![Kernel fusion and torch.compile](../assets/boards/inference/inf-kernels-fusion.png)
+
+### How it works
 
 **Kernel fusion** combines several operations into one kernel, so the intermediate results stay in registers or SRAM instead of going to HBM and back.
 
 Element-wise operations (add, multiply, GELU, SiLU, RMSNorm's scaling) do 1-10 FLOPs per value, so they are completely **memory-bound**. Their time is the time to read and write the tensor. If three element-wise ops run as three kernels, the tensor goes to HBM and back three times. Fused, it goes once.
 
-![Kernel fusion and torch.compile](../assets/boards/inference/inf-kernels-fusion.png)
+### The numbers
 
 Worked example: `y = gelu(x @ W + b)` on a 4096 × 4096 FP16 matrix (32 MB).
 
@@ -118,11 +175,19 @@ Worked example: `y = gelu(x @ W + b)` on a 4096 × 4096 FP16 matrix (32 MB).
 * Fused (bias + GELU in one kernel, or in the matmul's **epilogue**, the last step of the matmul kernel): one read and one write, or none. Total extra traffic: **0-64 MB**.
 * On a T4 (~320 GB/s), 128 MB is about 0.4 ms. The matmul itself (137 GFLOP) takes a few ms, so the gain here is modest. In a chain of only element-wise ops, the gain is several times.
 
-Real serving engines ship hand-written fused kernels for the hot paths. In vLLM you find custom ops such as `fused_add_rms_norm` (residual add + RMSNorm), `silu_and_mul` (the SwiGLU activation), `rotary_embedding`, a single merged QKV matmul, and fused MoE kernels. FlashAttention (Part 3) is the most famous fused kernel of all.
+### In real products
+
+Real serving engines ship hand-written fused kernels for the hot paths. In vLLM you find custom ops such as `fused_add_rms_norm` (residual add + RMSNorm), `silu_and_mul` (the SwiGLU activation), `rotary_embedding`, a single merged QKV matmul, and fused MoE kernels. FlashAttention (section 3) is the most famous fused kernel of all.
 
 ---
 
-## Part 3: FlashAttention
+## 3. FlashAttention
+
+### Picture it
+
+Standard attention fills the pantry with huge trays: every query scored against every key, all written down, carried out, and carried back. At 100k tokens the trays do not fit in any pantry. FlashAttention cooks in small batches on the counter. It scores one tile of keys, updates a running tally, throws the tile away, and moves on. The huge tray never exists.
+
+![Why standard attention runs out of room](../assets/boards/inference/inf-kernels-score-matrix.png)
 
 ### The problem: standard attention is a memory problem
 
@@ -147,7 +212,7 @@ The FLOPs of attention are not the bottleneck at these sizes; the HBM traffic fo
 
 ### The fix: tiling in SRAM
 
-A GPU has a small, very fast on-chip memory, **SRAM** (shared memory, next to the compute units). An A100 has 192 KB per SM × 108 SMs ≈ 20 MB, at roughly 19 TB/s (numbers from the FlashAttention paper). HBM is 40-80 GB at 1.5-2.0 TB/s. An H100 has about 228 KB per SM × 132 SMs ≈ 30 MB. SRAM is about **10× faster but about 4,000× smaller** than HBM.
+A GPU has a small, very fast on-chip memory, **SRAM** (shared memory, next to the compute units). An A100 has 192 KB per SM × 108 SMs ≈ 20 MB, at roughly 19 TB/s (numbers from the FlashAttention paper). An SM (streaming multiprocessor) is one of the GPU's compute blocks: one cooking station. HBM is 40-80 GB at 1.5-2.0 TB/s. An H100 has about 228 KB per SM × 132 SMs ≈ 30 MB. SRAM is about **10× faster but about 4,000× smaller** than HBM.
 
 **FlashAttention** (Dao et al., 2022) runs attention as **one fused kernel**:
 
@@ -168,6 +233,14 @@ Softmax needs the **maximum** of the row (for numerical safety) and the **sum** 
 * `o`: the running weighted sum of V rows, scaled to the current `m`.
 
 When a new tile has a larger maximum `m_new`, multiply the old `l` and `o` by `exp(m − m_new)`. That rescales the old values to the new maximum exactly. At the end, `O = o / l`. Because this is an exact rewrite of the same formula, **FlashAttention is exact**, not an approximation. Differences from standard attention are only floating-point rounding.
+
+The picture below works one row of 4 scores by hand, in 2 tiles of 2.
+
+![Online softmax worked by hand](../assets/boards/inference/inf-kernels-online-softmax.png)
+
+### In real products
+
+* **Long context at all.** Claude Code can send 100k+ tokens of repo context. With standard attention, the score matrix for one layer at N = 131,072 tokens and 32 heads in FP16 is 32 × 131,072² × 2 bytes ≈ **1.1 TB**. No GPU has that. FlashAttention never stores it, so long-context prefill is possible. Kettle Agent's big-repo prompts depend on it too.
 
 ### 🧪 Try it yourself: online softmax gives the same answer
 
@@ -228,6 +301,8 @@ Three points that interviewers like:
 * **FlashAttention mostly helps prefill and training.** There, N queries meet N keys. In **decode** there is one new query per sequence, and the work is reading the KV cache: a bandwidth problem of a different shape. Decode kernels (PagedAttention in vLLM, FlashDecoding-style "split-KV" kernels, FlashInfer's decode kernels) split the KV cache along the sequence so that all SMs help read it.
 * **FA3's FP8 mode** uses block quantization and "incoherent processing" (a random Hadamard rotation that spreads outliers) to keep FP8 attention accurate. The paper reports 2.6× lower numerical error than a baseline FP8 attention.
 
+**In real products: H100 vs A100.** FlashAttention-3 uses Hopper-only hardware features (asynchronous copies, warp specialization, FP8) and reaches about 740 TFLOPS in FP16 on an H100, about 75% of peak. Software written for the chip is part of why a new GPU generation is faster.
+
 ### Attention backends in vLLM
 
 vLLM calls its attention implementations **backends**. It picks one automatically from the GPU, dtype, head size and features (for example FP8 KV cache). You can force one with `--attention-backend`:
@@ -245,6 +320,8 @@ vllm serve Qwen/Qwen2.5-7B-Instruct --attention-backend FLASHINFER
 | `FLASHMLA`, `CUTLASS_MLA` | kernels for MLA (DeepSeek's multi-head latent attention) | for DeepSeek-style models |
 
 Two practical facts come from the docs. First, FlashAttention 2 does **not** support an FP8 KV cache (FA3/FA4, FlashInfer and Triton do). Second, `FLASH_ATTN` needs compute capability 8.0 or higher, so on a T4 (7.5) vLLM selects another backend. The older environment variable `VLLM_ATTENTION_BACKEND` still appears in many blog posts; current docs use the flag. The startup log prints the chosen backend; copy it into your benchmark notes.
+
+**In real products: every serving engine.** vLLM, SGLang and TensorRT-LLM all use FlashAttention-style kernels (FlashAttention, FlashInfer, or their own) for prefill, and paged variants for decode.
 
 ### 🧪 Try it yourself: naive attention vs PyTorch's fused attention
 
@@ -308,11 +385,17 @@ Expected output shape (T4, FP16):
 
 ---
 
-## Part 4: CUDA graphs
+## 4. CUDA graphs
+
+### Picture it
+
+Every evening the same dinner service runs. Instead of writing hundreds of cards each time, the head chef writes them once and laminates the whole set. During service the head chef hands over the laminated set with one gesture. The catch: a laminated set is for a fixed number of guests. Make sets for 1, 2, 4, 8 and 16 guests. A party of 5 uses the set for 8, and 3 places stay empty.
+
+![CUDA graphs: one recording per batch size](../assets/boards/inference/inf-kernels-graph-buckets.png)
 
 ### What a CUDA graph is
 
-A **CUDA graph** is a recorded sequence of kernel launches (with their arguments and memory addresses). You **capture** it once by running the work in capture mode. After that, one call **replays** the whole sequence on the GPU, with almost no CPU work per kernel. The launch tax from Part 1 disappears.
+A **CUDA graph** is a recorded sequence of kernel launches (with their arguments and memory addresses). You **capture** it once by running the work in capture mode. After that, one call **replays** the whole sequence on the GPU, with almost no CPU work per kernel. The launch tax from section 1 disappears.
 
 The limits come from "recorded":
 
@@ -346,7 +429,7 @@ vllm serve Qwen/Qwen2.5-0.5B-Instruct --enforce-eager
 The **costs**, which you see in the startup log:
 
 * **Memory.** Graphs need their own buffers. vLLM's docs note that graph memory "comes out of the KV cache". Compare `GPU KV cache size: N tokens` with and without `--enforce-eager`.
-* **Startup time.** Capture runs every graph size once, and torch.compile (Part 5) runs before it. A line like `Graph capturing finished in X secs, took Y GiB` reports both costs. Expect tens of seconds to a few minutes in total, depending on the model and the number of sizes.
+* **Startup time.** Capture runs every graph size once, and torch.compile (section 5) runs before it. A line like `Graph capturing finished in X secs, took Y GiB` reports both costs. Expect tens of seconds to a few minutes in total, depending on the model and the number of sizes.
 * **Padding waste.** A batch of 17 in a graph for 24 computes 7 empty slots.
 
 The list of captured sizes is set in `CompilationConfig` (fields such as `cudagraph_capture_sizes` and `max_cudagraph_capture_size` in recent releases; the docs also describe separate decode and prefill capture sizes). The names change between versions, so check `vllm serve --help` and the CUDA graphs design doc for your version before you tune them.
@@ -355,13 +438,23 @@ The list of captured sizes is set in `CompilationConfig` (fields such as `cudagr
 
 SGLang has the same ideas with its own flags (decode and prefill CUDA graph settings and `--enable-torch-compile`). Run `python3 -m sglang.launch_server --help` for the current names.
 
+### In real products
+
+* **vLLM startup.** When you run `vllm serve`, the log shows torch.compile time and a line like `Graph capturing finished in X secs, took Y GiB`. Those seconds and GiB are the price of CUDA graphs and torch.compile. The tokens/s you get afterwards is the payoff.
+
 > 🙋 **Question:** *"If CUDA graphs are so good, why does vLLM not capture every batch size from 1 to 1,024?"*
 >
 > Each captured size costs capture time at startup and graph memory that comes out of the KV cache. 1,024 graphs would take minutes to capture and cost KV cache space that serves real users. Above a few hundred sequences per step, kernels are long enough that launch overhead is small anyway, so vLLM runs those batches without a full graph. Engines capture a sparse list of sizes and pad up to the next one.
 
 ---
 
-## Part 5: torch.compile basics
+## 5. torch.compile basics
+
+### Picture it
+
+A new chef reads the whole recipe book before service. The chef finds steps that can share one card, writes new, smarter cards, and notes the conditions ("this card works for 8 guests with these pans"). If service changes (a new party size), the chef rewrites the cards. If a recipe step is unreadable, the chef stops, does that step by hand, and starts a new card after it.
+
+### How it works
 
 `torch.compile` turns a PyTorch function or model into optimized code without hand-written kernels. Three parts do the work:
 
@@ -454,13 +547,13 @@ Expected output shape (the first compiled call takes several seconds because it 
 
 * Kernel names tell you who wrote them: names with `gemm` come from cuBLAS, names that start with `triton_` come from Inductor.
 * Add `print(x.sum().item())` inside `chain`, and run with `TORCH_LOGS="graph_breaks"`. You see the break, and the fused kernel splits into pieces.
-* Try `torch.compile(f, mode="reduce-overhead")` on the small `launch_overhead.py` loop from Part 1. It applies CUDA graphs for you.
+* Try `torch.compile(f, mode="reduce-overhead")` on the small `launch_overhead.py` loop from section 1. It applies CUDA graphs for you.
 
 ### 🧪 Try it yourself: vLLM with and without CUDA graphs
 
 **☁️ GPU** · free Google Colab T4, or a rented L4 · about 40 minutes.
 
-This lab shows the effect on a real engine. A small model makes the effect large.
+This lab shows the effect on a real engine. A small model makes the effect large. It is the same experiment that solves the Kettle router mystery.
 
 **Hardware:** Colab T4 (free). vLLM supports compute capability 7.5 (T4) and up. The T4 has no BF16, so pass `--dtype half`. The vLLM wheels need a recent CUDA driver. If `pip install vllm` fails on Colab, rent an L4 24 GB and drop `--dtype half`. An L4 costs about $0.40-0.80/hour (approximate for late 2026; check the current price).
 
@@ -495,13 +588,17 @@ Expected shape:
 **What to notice:**
 
 * Write down all three costs and the benefit: startup seconds, GiB, KV cache tokens, and TPOT at concurrency 1 and 32. That is a complete trade-off, not a slogan.
-* Repeat with a 7B model on an L4 (`Qwen/Qwen2.5-7B-Instruct`, `--max-model-len 4096`). The TPOT gain at concurrency 1 is much smaller, because each kernel now reads much more data. This matches the table in Part 1.
+* Repeat with a 7B model on an L4 (`Qwen/Qwen2.5-7B-Instruct`, `--max-model-len 4096`). The TPOT gain at concurrency 1 is much smaller, because each kernel now reads much more data. This matches the table in section 1.
 
 ---
 
-## Part 6: Putting it together in a real decode step
+## 6. Putting it together in a real decode step
 
-Here is one decode step of a 7B model in vLLM at batch 16, with the techniques from this page and the last two pages:
+### Picture it
+
+One decode step is one dinner service. The head chef picks the guests, hands over one laminated set of cards, and the cooks run every fused card in order, with specialist cooks for the sauce (attention) and packed ingredients (quantized weights).
+
+Here is one decode step of a 7B model in vLLM at batch 16, with the techniques from this lesson and the last two lessons ([Lesson 8](quantization.md), [Lesson 9](speculative-decoding.md)):
 
 ```
 CPU (vLLM scheduler) picks 16 requests, copies their token IDs into the static input buffer
@@ -517,11 +614,11 @@ Each item maps to a measurable choice: the quantization method (memory, decode s
 
 > 🙋 **Question:** *"Do I need to write CUDA kernels to work as an inference engineer?"*
 >
-> For most platform and serving roles, no. You must know **which** kernel runs, **why** it is fast or slow (bytes moved, launches, fusion), and **how to measure** it (profiler traces, startup logs, benchmarks). Kernel engineering is a specialty on top. Many teams write their kernels in Triton or use libraries like FlashInfer and CUTLASS. [GPU Programming](gpu-programming.md) gives you enough to read a Triton kernel and a profiler trace, which is what interviewers usually expect.
+> For most platform and serving roles, no. You must know **which** kernel runs, **why** it is fast or slow (bytes moved, launches, fusion), and **how to measure** it (profiler traces, startup logs, benchmarks). Kernel engineering is a specialty on top. Many teams write their kernels in Triton or use libraries like FlashInfer and CUTLASS. [Lesson 15: GPU Programming](gpu-programming.md) gives you enough to read a Triton kernel and a profiler trace, which is what interviewers usually expect.
 
 > 🙋 **Question:** *"My profiler trace shows the GPU busy only 40% of the time during decode. Is the GPU too slow?"*
 >
-> The opposite. The GPU is waiting. Gaps between kernels mean the CPU can not launch work fast enough (launch-bound), or the scheduler does Python work between steps. Check that CUDA graphs are on (no `--enforce-eager`), check that the batch size is inside the captured sizes, and look for CPU work between steps (tokenization, logits processing, structured-output grammar). This is why vLLM V1 moved the API server and the engine core into separate processes ([vLLM Deep Dive](vllm.md)).
+> The opposite. The GPU is waiting. Gaps between kernels mean the CPU can not launch work fast enough (launch-bound), or the scheduler does Python work between steps. Check that CUDA graphs are on (no `--enforce-eager`), check that the batch size is inside the captured sizes, and look for CPU work between steps (tokenization, logits processing, structured-output grammar). This is why vLLM V1 moved the API server and the engine core into separate processes ([Lesson 5: vLLM Deep Dive](vllm.md)).
 
 ---
 
@@ -530,8 +627,50 @@ Each item maps to a measurable choice: the quantization method (memory, decode s
 * **Defaults are good.** vLLM picks the attention backend, compiles, and captures graphs automatically. Change these only with a benchmark that shows a gain.
 * **Startup time is an autoscaling cost.** A new replica that needs 2-5 minutes (model download + weights load + torch.compile + graph capture) is useless for a traffic spike that lasts 3 minutes. Keep the compile cache on a persistent volume, pre-pull model weights, and keep warm replicas.
 * **Memory accounting.** Graph memory and the torch.compile workspace come out of the KV cache. The startup log is your source of truth.
-* **Correctness incidents.** Kernel bugs exist: a new attention backend or a new FP8 kernel can change outputs. Run your eval set (the rinne-style harness in [Quantization](quantization.md)) after every engine upgrade, not only after model changes.
+* **Correctness incidents.** Kernel bugs exist: a new attention backend or a new FP8 kernel can change outputs. Run your eval set (the rinne-style harness in [Lesson 8: Quantization](quantization.md)) after every engine upgrade, not only after model changes.
 * **Hardware specific.** FA3 is for Hopper, FA4 and FlashInfer's TRT-LLM paths for Blackwell, FA2 for Ampere; T4 falls back to other kernels. The same flags give different speeds on different GPUs. Always state the GPU next to a number.
+
+---
+
+## How the story ends
+
+You remove `--enforce-eager` from the router's start command and restart it. The startup log now shows torch.compile time and a `Graph capturing finished in X secs, took Y GiB` line. You copy both into your notes, with the `GPU KV cache size` before and after.
+
+* **The router.** The profiler trace no longer shows white gaps. One CUDA graph replay replaces about 300 launches per step. For a 0.5B model the launch time (about 1.5 ms) was larger than the weight read (about 0.3 ms on an H100), so TPOT at concurrency 1 drops a lot: the lab shows 2× or more for a 0.5B model. You now know the price too: tens of seconds to a few minutes of startup, and some GiB taken from the KV cache. For a router that restarts rarely, that price is small.
+* **The long prompts.** The startup log shows that vLLM picked a FlashAttention-style backend. It never writes the 1.1 TB score matrix; it keeps a running max and sum per row, so its extra memory grows with N, not N². You also check one trap: Kettle Help now uses `--kv-cache-dtype fp8` from Lesson 8, so its backend must read FP8 KV (FlashInfer, Triton or FA3/FA4). FlashAttention 2 can not.
+
+You add one rule to the team runbook: "Never ship `--enforce-eager` to production without a benchmark row that says so. Always copy the attention backend name into the benchmark notes."
+
+---
+
+## 🛠️ Build it
+
+Add a "kernels" section to your benchmark repo (the Part 3 project repo, next to the [quantization matrix](quantization.md)) with three small tables. Each row states GPU, PyTorch / vLLM version and dtype.
+
+**Table 1: attention, naive vs fused** (from `attn_bench.py`)
+
+| N | naive ms | naive peak MiB | SDPA (auto) ms | SDPA peak MiB | backend chosen | speedup |
+|---|---|---|---|---|---|---|
+| 512 … 8,192 | | | | | | |
+
+Chart: peak memory vs N on log-log axes, naive vs SDPA. The slopes (2 vs 1) are O(N²) vs O(N) in one picture.
+
+**Table 2: launches and fusion** (from `launch_overhead.py` and `compile_fusion.py`)
+
+| Test | eager | compiled / graph | kernels eager → compiled | speedup |
+|---|---|---|---|---|
+| 400 tiny kernels | | | 400 → 1 replay | |
+| matmul + bias + GELU | | | | |
+| element-wise chain | | | | |
+
+**Table 3: vLLM CUDA graphs** (from the vLLM lab)
+
+| Mode | Startup to ready (s) | Graph memory (GiB) | KV cache tokens | TPOT p50 c=1 (ms) | TPOT p50 c=32 (ms) |
+|---|---|---|---|---|---|
+| default (graphs) | | | | | |
+| `--enforce-eager` | | | | | |
+
+Write one conclusion per table, with the cell it comes from. Example: "On a T4, CUDA graphs cut TPOT at c=1 from __ to __ ms for Qwen2.5-0.5B at a cost of __ s startup and __ GiB (= __ KV tokens)."
 
 ---
 
@@ -584,37 +723,6 @@ Not every attention backend reads an FP8 KV cache. Per the vLLM docs, FlashAtten
 
 ---
 
-## 📏 Deliverable / write the number down
-
-Add a "kernels" section to your benchmark repo with three small tables. Each row states GPU, PyTorch / vLLM version and dtype.
-
-**Table 1: attention, naive vs fused** (from `attn_bench.py`)
-
-| N | naive ms | naive peak MiB | SDPA (auto) ms | SDPA peak MiB | backend chosen | speedup |
-|---|---|---|---|---|---|---|
-| 512 … 8,192 | | | | | | |
-
-Chart: peak memory vs N on log-log axes, naive vs SDPA. The slopes (2 vs 1) are O(N²) vs O(N) in one picture.
-
-**Table 2: launches and fusion** (from `launch_overhead.py` and `compile_fusion.py`)
-
-| Test | eager | compiled / graph | kernels eager → compiled | speedup |
-|---|---|---|---|---|
-| 400 tiny kernels | | | 400 → 1 replay | |
-| matmul + bias + GELU | | | | |
-| element-wise chain | | | | |
-
-**Table 3: vLLM CUDA graphs** (from the vLLM lab)
-
-| Mode | Startup to ready (s) | Graph memory (GiB) | KV cache tokens | TPOT p50 c=1 (ms) | TPOT p50 c=32 (ms) |
-|---|---|---|---|---|---|
-| default (graphs) | | | | | |
-| `--enforce-eager` | | | | | |
-
-Write one conclusion per table, with the cell it comes from. Example: "On a T4, CUDA graphs cut TPOT at c=1 from __ to __ ms for Qwen2.5-0.5B at a cost of __ s startup and __ GiB (= __ KV tokens)."
-
----
-
 ## 📚 Go deeper
 
 * Dao, Fu, Ermon, Rudra, Ré, **"FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness"** (NeurIPS 2022), arXiv:2205.14135.
@@ -627,4 +735,4 @@ Write one conclusion per table, with the cell it comes from. Example: "On a T4, 
 * PyTorch docs: **"torch.compile"** tutorial and **"Accelerating PyTorch with CUDA Graphs"** (PyTorch blog, 2021).
 * NVIDIA CUDA Programming Guide, section **"CUDA Graphs"**.
 * vLLM docs: **CUDA Graphs** design page (https://docs.vllm.ai/en/latest/design/cuda_graphs/), **Attention Backend Feature Support** (https://docs.vllm.ai/en/latest/design/attention_backends/), and the **torch.compile integration** design page.
-* Horace He, **"Making Deep Learning Go Brrrr From First Principles"** (blog post, 2022): compute-bound vs memory-bound vs overhead-bound, the best short read on this whole page.
+* Horace He, **"Making Deep Learning Go Brrrr From First Principles"** (blog post, 2022): compute-bound vs memory-bound vs overhead-bound, the best short read on this whole lesson.

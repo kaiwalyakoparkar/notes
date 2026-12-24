@@ -1,8 +1,46 @@
-# KV Cache Math
+# Lesson 2: KV Cache Math
 
-> **Back to:** [Self-Attention](../ai-engineering/attention.md) explained Query, Key and Value. [Generating Text](../ai-engineering/generation.md) introduced the KV cache as the model's "notebook". [Latency & Cost Metrics](metrics.md) showed that batch size sets the cost per token. This page shows that the **KV cache sets the batch size**.
+**Part 1: How inference works** · about 3 hours (2 h reading and arithmetic, 1 h labs) · [previous lesson](metrics.md) · [next lesson](gpu-basics.md)
 
-**Week 1** · about 3 hours (2 h reading and arithmetic, 1 h labs) · after this page you can:
+> **Before this lesson:** [Self-Attention](../ai-engineering/attention.md) explained Query, Key and Value. [Generating Text](../ai-engineering/generation.md) introduced the KV cache as the model's "notebook". [Latency & Cost Metrics](metrics.md) showed that batch size sets the cost per token. This lesson shows that the **KV cache sets the batch size**.
+
+---
+
+## The story
+
+Remember launch day in [Lesson 1](metrics.md)? Kettle survived it, and the team now measures TTFT, TPOT and cost. Then sales brings good news. A big customer wants Kettle Agent to read their **whole repo** in one conversation. Sales promised them **128k tokens of context** (about 131,000 tokens) for every user.
+
+You test it on one H100 GPU (80 GB of memory) with Llama-3.1-8B. The model weights use only 16 GB of the 80 GB. Three test users open their repos, and everything is fine. The fourth user's request waits. The server says that its memory is full.
+
+How can 80 GB be full when the model uses only 16 GB? The answer is the guests' **notebooks**: the KV cache. In this lesson, you learn to calculate its size for any model. At the end, you can tell sales exactly how many users fit at each context length, and why some models are much cheaper to serve than others.
+
+![Sales promised 128k tokens of context. Only 3 users fit.](../assets/boards/inference/inf-kv-cache-shelf-story.png)
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| **Layer** | One of the many identical blocks that a model stacks; each one reads and refines the tokens | One station on the kitchen line |
+| **Query (Q)** | The newest token's question: "what am I looking for?" | The chef asks "what did this guest order before?" |
+| **Key (K)** | Each token's label: "what do I contain?" | The heading on a notebook line |
+| **Value (V)** | What a token gives when it is picked | The text on that notebook line |
+| **KV cache** | The K and V of every earlier token, kept in GPU memory | Each guest's notebook |
+| **Attention head** | One of several parallel "readers" in a layer; each looks for different things | Several cooks who read the same notebook for different details |
+| **head_dim** | The length of one K or V vector (how many numbers) | How wide one notebook line is |
+| **MHA / MQA / GQA** | Every head has its own K and V / all heads share one / groups of heads share one | Each cook has a notebook / all cooks share one / each team shares one |
+| **MLA** | DeepSeek's method: store one small compressed vector per token instead of K and V | A short-hand summary instead of full notes |
+| **BF16 / FP8** | Number formats: 2 bytes per value / 1 byte per value | Normal handwriting / smaller handwriting |
+| **Context length** | All tokens of one conversation so far: prompt plus answer | How many pages the notebook has |
+| **VRAM / HBM** | The GPU's own memory | The pantry shelf |
+| **KV pool** | The part of GPU memory that the engine keeps for KV caches | The part of the shelf kept for notebooks |
+| **Preemption** | The engine pauses a running request to free memory, and recomputes it later | A guest gives up their seat and comes back later |
+| **Sliding window** | Each token looks back only at the last W tokens | The notebook keeps only the last W pages |
+
+---
+
+## What you will be able to do
 
 * Explain what K and V are, why the server keeps them, and what happens without them.
 * Calculate the KV cache size of any model from its `config.json`, by hand and with a script.
@@ -12,21 +50,23 @@
 
 ---
 
-## Why this page exists
+## Why this matters
 
 Here is a real question from capacity planning: *"We serve Llama-3.1-8B on one H100. How many users can we serve at the same time?"*
 
 The weights are 16 GB. The GPU has 80 GB. A naive answer is "the rest is free, so many". The real answer is: **it depends on how long each conversation is**. At 4,000 tokens per user, about 100 users fit. At 128,000 tokens per user, about 3 fit. The difference is the KV cache.
 
-Every serving engine you meet in this section (vLLM's PagedAttention, SGLang's RadixAttention, prefix caching, FP8 KV cache, disaggregation) is a way to store, share or move the KV cache. If you can do the arithmetic on this page, you understand why those features exist.
+Every serving engine feature you meet in later lessons (vLLM's PagedAttention, SGLang's RadixAttention, prefix caching, FP8 KV cache, disaggregation) is a way to store, share or move the KV cache. If you can do the arithmetic in this lesson, you understand why those features exist.
 
-**The kitchen version:** the weights are the recipe book. One copy serves all guests. The KV cache is **each guest's notebook**: the chef writes down every detail of that guest's order so far, so the chef does not ask again. The recipe book has a fixed size. The notebooks grow with every course, and every new guest brings a new one. The pantry shelf (VRAM) fills with notebooks long before it fills with recipe books.
+**Picture it: the kitchen.** The weights are the recipe book. One copy serves all guests. The KV cache is **each guest's notebook**: the chef writes down every detail of that guest's order so far, so the chef does not ask again. The recipe book has a fixed size. The notebooks grow with every course, and every new guest brings a new one. The pantry shelf (VRAM) fills with notebooks long before it fills with recipe books.
 
 ---
 
 ## What K and V are, and why we keep them
 
-In [self-attention](../ai-engineering/attention.md), each token makes three vectors in every layer:
+**Picture it.** A guest orders course after course. Before each new course, the chef must know everything the guest said so far. The chef can ask the guest to repeat the whole order every time. Or the chef can keep a notebook and add one line per course. The notebook is faster, but it takes space on the shelf.
+
+**How it works.** In [self-attention](../ai-engineering/attention.md), each token makes three vectors in every layer:
 
 * **Query (Q):** "what am I looking for?"
 * **Key (K):** "what do I contain?" (other tokens compare their query with this)
@@ -39,7 +79,9 @@ So the server has two choices for every decode step:
 1. **Recompute** K and V for all earlier tokens, in every layer, for every new token. The work for token number `n` grows with `n`, and the total work for an answer grows with `n²`.
 2. **Keep** K and V from earlier steps in GPU memory, and compute K and V only for the one new token. This is the **KV cache**.
 
-Every serving engine picks option 2. It trades memory for compute. The price is the memory, and this page is about that price.
+Every serving engine picks option 2. It trades memory for compute. The price is the memory, and this lesson is about that price.
+
+![Recompute every step, or keep a notebook?](../assets/boards/inference/inf-kv-cache-notebook.png)
 
 > 🙋 **Question:** *"Why cache K and V, but not Q?"*
 >
@@ -53,7 +95,11 @@ Every serving engine picks option 2. It trades memory for compute. The price is 
 
 ## The formula
 
+**Picture it.** One notebook line holds one token. Its size depends on how many stations (layers) write in it, how many cooks per station keep notes (KV heads), how wide each note is (head_dim), and how small the handwriting is (bytes per value). Multiply those, and you get the size of one line. Multiply by the number of lines (tokens) and notebooks (users), and you get the shelf space.
+
 ![KV cache bytes, one factor at a time](../assets/boards/inference/inf-kv-cache-formula.png)
+
+**How it works.**
 
 ```
 KV cache bytes = 2 × layers × kv_heads × head_dim × bytes_per_value × tokens (× users)
@@ -71,9 +117,9 @@ Each factor, and where it comes from:
 | `tokens` | prompt tokens + tokens generated so far | grows during the request |
 | `users` | requests in the batch | grows with traffic |
 
-The first five factors are fixed for a model and a data type. Multiply them once to get the **bytes per token**. Then everything else is "bytes per token × tokens in memory".
+The first five factors are fixed for a model and a data type. `config.json` is the small settings file that every model on Hugging Face (the main website for open models) ships with its weights. Multiply them once to get the **bytes per token**. Then everything else is "bytes per token × tokens in memory".
 
-### Worked example: Llama-3.1-8B
+### The numbers: Llama-3.1-8B
 
 From the model's `config.json`: `num_hidden_layers` = 32, `num_attention_heads` = 32, `num_key_value_heads` = 8, `head_dim` = 128.
 
@@ -97,11 +143,13 @@ Now multiply by the context length:
 
 > 🙋 **Question:** *"KiB, MiB, GiB vs KB, MB, GB, does it matter?"*
 >
-> A little. 1 KiB = 1,024 bytes; 1 KB = 1,000 bytes. 1 GiB is ~7% bigger than 1 GB. GPU vendors sell memory in GB-like units (an "80 GB" H100 has ~79.6 GiB usable from the driver's view). The formula gives exact bytes. On this page, KV cache sizes use KiB/MiB/GiB (powers of 2), and GPU memory budgets use GB. For capacity planning, a 7% difference is smaller than the other uncertainties, but do not mix units inside one calculation.
+> A little. 1 KiB = 1,024 bytes; 1 KB = 1,000 bytes. 1 GiB is ~7% bigger than 1 GB. GPU vendors sell memory in GB-like units (an "80 GB" H100 has ~79.6 GiB usable from the driver's view). The formula gives exact bytes. In this lesson, KV cache sizes use KiB/MiB/GiB (powers of 2), and GPU memory budgets use GB. For capacity planning, a 7% difference is smaller than the other uncertainties, but do not mix units inside one calculation.
 
 ### The three models every inference engineer should know by heart
 
 All numbers checked against each model's `config.json` on Hugging Face. BF16 = 2 bytes per value, FP8 = 1 byte.
+
+![Notebook size per token for real models](../assets/boards/inference/inf-kv-cache-per-model.png)
 
 | Model | layers | query heads | KV heads | head_dim | KiB per token (BF16) |
 |---|---|---|---|---|---|
@@ -119,7 +167,7 @@ KV cache **per user** at each context length:
 
 Notes:
 
-* Qwen2.5-7B's config says `max_position_embeddings: 32768`. Its model card describes 128k context with YaRN rope scaling. The 128k column shows what that costs if you enable it.
+* Qwen2.5-7B's config says `max_position_embeddings: 32768`. Its model card describes 128k context with YaRN rope scaling (a method that stretches the model's position signal to longer texts). The 128k column shows what that costs if you enable it.
 * **Qwen2.5-7B has less than half the KV cache per token of Llama-3.1-8B**, although the models are about the same size. The reason is 4 KV heads and 28 layers, instead of 8 KV heads and 32 layers. For a long-context product, this matters more than the 0.5B difference in parameters.
 * Surprise example: **Qwen3-1.7B** (28 layers, 8 KV heads, head_dim 128) needs **112 KiB per token**, about twice Qwen2.5-7B, a model four times larger. Small models are not always small in KV cache. Always read the config.
 
@@ -145,9 +193,11 @@ Bytes per token = 2 × 28 × 2 × 128 × 2 = 28,672 bytes = 28 KiB.
 
 ## MHA vs MQA vs GQA vs MLA
 
+**Picture it.** A station has 32 cooks. In the old design, every cook keeps a private notebook: 32 notebooks per guest. A newer design gives one notebook to each team of 4 cooks: 8 notebooks per guest, 4× less shelf space. The extreme design gives one notebook to all 32 cooks. DeepSeek's design keeps one short-hand summary that every cook can expand when they need it.
+
 ![Fewer K/V heads, smaller notebook](../assets/boards/inference/inf-kv-cache-variants.png)
 
-The `kv_heads` factor is a model design choice. It is the biggest lever on KV cache size, and the model designers pull it **for inference cost**, not for quality.
+**How it works.** The `kv_heads` factor is a model design choice. It is the biggest lever on KV cache size, and the model designers pull it **for inference cost**, not for quality.
 
 ### MHA: multi-head attention (the original)
 
@@ -167,9 +217,9 @@ On an 80 GB A100 with ~55 GB free for KV cache, that is ~26 users at 4k context.
 All query heads share **one** K head and one V head. `kv_heads = 1`. Noam Shazeer proposed it in 2019 ("Fast Transformer Decoding: One Write-Head is All You Need"). Google's PaLM used it.
 
 * Saving: `num_attention_heads ×`. For a model with 32 query heads, the KV cache is 32× smaller.
-* Cost: some quality loss, and less flexible tensor parallelism (one KV head cannot be split across 8 GPUs, so each GPU keeps a copy).
+* Cost: some quality loss, and less flexible tensor parallelism (splitting one model over several GPUs; one KV head cannot be split across 8 GPUs, so each GPU keeps a copy).
 
-**Real example, Character.ai.** In its 2024 engineering post "Optimizing AI Inference at Character.AI", the company described three tricks that together cut its KV cache by more than 20×:
+**In real products: Character.ai.** In its 2024 engineering post "Optimizing AI Inference at Character.AI", the company described three tricks that together cut its KV cache by more than 20×:
 
 * **MQA** in all layers: they say ~8× smaller than the GQA common in open models.
 * **Local attention** in most layers, with global attention in only 1 of every 6 layers.
@@ -215,9 +265,9 @@ Same model with plain MHA (128 heads, K = 192 dims incl. rope, V = 128 dims):
 ratio ≈ 71×
 ```
 
-So **DeepSeek-V3, a 671B-parameter model, has about the same KV cache per token as Qwen2.5-7B (56 KiB) and less than Llama-3.1-8B (128 KiB)**. The DeepSeek-V2 paper reports a 93.3% smaller KV cache than its earlier dense DeepSeek 67B model. MLA costs a bit more compute per step (the up-projection), but decode is memory-bound, so extra compute is cheap and memory is expensive. That trade is the whole idea.
+So **DeepSeek-V3, a 671B-parameter model, has about the same KV cache per token as Qwen2.5-7B (56 KiB) and less than Llama-3.1-8B (128 KiB)**. The DeepSeek-V2 paper reports a 93.3% smaller KV cache than its earlier dense DeepSeek 67B model. MLA costs a bit more compute per step (the up-projection), but decode is memory-bound (limited by memory speed, not maths; see [Lesson 3](gpu-basics.md)), so extra compute is cheap and memory is expensive. That trade is the whole idea.
 
-In serving engines, the up-projection matrices are folded ("absorbed") into the query and output projections. Decode attention then reads only the 576-value latent per token, and all 128 heads share that one read. This gives MLA decode a high arithmetic intensity.
+In serving engines, the up-projection matrices are folded ("absorbed") into the query and output projections. Decode attention then reads only the 576-value latent per token, and all 128 heads share that one read. This gives MLA decode a high arithmetic intensity (much maths for each byte read, see [Lesson 3](gpu-basics.md#arithmetic-intensity)).
 
 | Method | KV stored per token per layer | Saving vs MHA | Real models |
 |---|---|---|---|
@@ -230,9 +280,11 @@ In serving engines, the up-projection matrices are folded ("absorbed") into the 
 
 ## How many users fit on one GPU
 
+**Picture it.** Put the recipe book on the shelf first. Keep a little space for the chef's tools. Everything that is left is notebook space. Divide that space by the size of one notebook, and you know how many guests you can seat.
+
 ![One H100 (80 GB) serving Llama-3.1-8B](../assets/boards/inference/inf-kv-cache-budget.png)
 
-A serving engine splits GPU memory into four parts:
+**How it works.** A serving engine splits GPU memory into four parts:
 
 ```
 GPU memory × utilisation limit = weights + activations/overhead + KV cache pool (+ spare)
@@ -240,7 +292,7 @@ GPU memory × utilisation limit = weights + activations/overhead + KV cache pool
 
 * **Utilisation limit:** vLLM uses `--gpu-memory-utilization` (default 0.9). It leaves 10% for other processes and safety.
 * **Weights:** parameters × bytes (8B × 2 bytes = 16 GB in BF16; see [Model Weights](../ai-engineering/model-weights.md)).
-* **Activations and overhead:** temporary tensors for one forward pass, CUDA graphs, the CUDA context. Approx 1-5 GB for small and medium models; vLLM measures it at startup with a test pass.
+* **Activations and overhead:** temporary tensors (arrays of numbers) for one forward pass, CUDA graphs (pre-recorded GPU work, see [Lesson 10](kernels.md)), the CUDA context (NVIDIA's software state on the GPU). Approx 1-5 GB for small and medium models; vLLM measures it at startup with a test pass.
 * **KV cache pool:** everything that is left. The engine cuts it into fixed blocks and gives blocks to requests as they grow.
 
 ### Worked example 1: Llama-3.1-8B on one H100 80 GB
@@ -426,15 +478,19 @@ Then restart with `--kv-cache-dtype fp8` and compare. Then restart with `--gpu-m
 
 ## Long context: why it costs so much
 
-Long context costs in three places. Each one is a real reason that providers charge more or limit context.
+**Picture it.** A guest with a 300-page notebook costs the kitchen three ways. The notebook takes shelf space. The chef must read every page before each new course. And the first reading of the order, before any food comes out, takes a long time.
+
+**How it works.** Long context costs in three places. Each one is a real reason that providers charge more or limit context.
 
 1. **Memory (capacity):** the KV cache grows linearly with tokens, as above. A 128k-token user of Llama-3.1-8B takes the space of ~32 users at 4k.
 2. **Memory traffic (decode speed):** every decode step reads the user's full KV cache from HBM. At 128k tokens, Llama-3.1-8B reads 16 GB of weights **plus** 17 GB of KV cache per step. On an H100, the ceiling falls from ~208 tokens/s to ~100 tokens/s for that user. Long-context users decode more slowly, even alone.
 3. **Compute (prefill):** in prefill, every token attends to all earlier tokens, so attention work grows with the **square** of the prompt length. For short prompts the weight matmuls dominate. Above roughly 10-30k tokens (depends on the model), attention becomes a big share of prefill time.
 
-**Real example, Claude Code on a large repo.** A coding agent session can carry 100k+ tokens of context. Without prompt caching, every turn pays the full prefill (compute) again, and the server holds a huge KV cache (memory) for the turn. With caching, the provider keeps the KV cache of the unchanged prefix and pays only for the new tokens. This is why agent harnesses put the stable parts (system prompt, tool definitions, files) first. See [Harness Engineering](../ai-engineering/harness-engineering.md).
+**In real products: Claude Code on a large repo.** A coding agent session can carry 100k+ tokens of context. Without prompt caching, every turn pays the full prefill (compute) again, and the server holds a huge KV cache (memory) for the turn. With caching, the provider keeps the KV cache of the unchanged prefix and pays only for the new tokens. This is why agent harnesses put the stable parts (system prompt, tool definitions, files) first. See [Harness Engineering](../ai-engineering/harness-engineering.md).
 
 ### Sliding-window attention: capping the notebook
+
+![Sliding window: the notebook keeps only the last W pages](../assets/boards/inference/inf-kv-cache-sliding-window.png)
 
 **Sliding-window attention** (also called local attention) lets each token attend only to the last `W` tokens, not to the whole context. The KV cache of that layer then never needs more than `W` tokens per user.
 
@@ -453,7 +509,9 @@ The trade: windowed layers cannot directly "see" far-back tokens, so model quali
 
 ## The KV cache is the real limiter of batch size
 
-Put the pieces together. In decode, the server wants a **big batch**, because one read of the weights then serves many users ([Latency & Cost Metrics](metrics.md#throughput-three-numbers-that-people-mix-up)). Three things limit the batch:
+**Picture it.** The chef can carry plates for 100 guests per pantry walk. But the restaurant has notebook space for only 13 guests with very long orders. So only 13 guests sit down, and the chef walks to the pantry with a nearly empty tray. Seats, not the chef, set the pace.
+
+**How it works.** Put the pieces together. In decode, the server wants a **big batch**, because one read of the weights then serves many users ([Latency & Cost Metrics](metrics.md#throughput-three-numbers-that-people-mix-up)). Three things limit the batch:
 
 1. **The engine setting:** vLLM `--max-num-seqs` (max running requests). In recent versions the default depends on the GPU: 256 on most GPUs, 1024 on H100/H200-class GPUs. Check `vllm serve --help` for your version.
 2. **The SLO:** a bigger batch makes each step slower (higher TPOT).
@@ -461,7 +519,7 @@ Put the pieces together. In decode, the server wants a **big batch**, because on
 
 For long-context and agent workloads, number 3 usually wins. Example: an agent platform runs Llama-3.1-8B on an H100 with 404,000 tokens of KV pool. Agent requests carry ~30,000 tokens of context. Only ~13 requests fit, even though the GPU has compute and bandwidth for 100+. The GPU is **memory-capacity-bound** at batch 13, and cost per token is high.
 
-The fixes for "KV cache is full" are the topics of the next weeks:
+The fixes for "KV cache is full" are the topics of later lessons:
 
 | Fix | What it changes in the formula | Page |
 |---|---|---|
@@ -469,7 +527,7 @@ The fixes for "KV cache is full" are the topics of the next weeks:
 | Prefix caching / RadixAttention | share the same prefix's KV between users (store `tokens` once) | [vLLM Deep Dive](vllm.md), [SGLang](sglang-and-local.md) |
 | PagedAttention | no wasted reserved space per request | [vLLM Deep Dive](vllm.md) |
 | Tensor parallelism | more GPUs → more memory for the pool | [Multi-GPU & Disaggregation](parallelism.md) |
-| Pick a model with fewer KV heads or MLA | smaller `kv_heads × head_dim` | this page |
+| Pick a model with fewer KV heads or MLA | smaller `kv_heads × head_dim` | this lesson |
 | CPU offload / tiered KV storage | move cold KV to host memory or SSD | [TensorRT-LLM & Distributed Serving](tensorrt-and-distributed.md) |
 | Shorter prompts | fewer `tokens` | [Agent Inference Economics](economics.md) |
 
@@ -506,6 +564,43 @@ vllm bench serve --model Qwen/Qwen2.5-1.5B-Instruct --dataset-name random \
 * **Context length limits are capacity decisions.** When a provider sets a lower default context window than the model supports, part of the reason is the KV cache. In vLLM, `--max-model-len` caps the longest request. Set it to what your product needs, not to the model's maximum.
 * **KV cache moves between machines.** In disaggregated serving, prefill GPUs send the KV cache to decode GPUs over the network. Llama-3.1-70B at 32k tokens is 10 GiB per request. On a 400 Gb/s link (~50 GB/s), that transfer takes ~0.2 s. KV size becomes a network problem too.
 * **Tool definitions are KV cache.** In an MCP-heavy agent, 30 tools with long JSON schemas can add 10,000+ tokens to every request. That is ~1.2 GiB of KV cache per request on Llama-3.1-8B, unless prefix caching shares it. See [MCP](../ai-engineering/mcp.md) and [Agent Inference Economics](economics.md).
+
+---
+
+## How the story ends
+
+You go back to sales with numbers, not "it depends". For Llama-3.1-8B on one H100 (80 GB, `--gpu-memory-utilization 0.9`, ~3 GB overhead), the KV pool is ~53 GB, which is ~404,000 tokens:
+
+| Context per user | Users that fit (BF16 KV) | Users that fit (FP8 KV) |
+|---|---|---|
+| 4k tokens | ~98 | ~197 |
+| 32k tokens | ~12 | ~24 |
+| 128k tokens | ~3 | ~6 |
+
+You add three sentences that sales can repeat to the customer:
+
+1. **The weights are not the problem. The notebooks are.** At 128k tokens, one user's KV cache is 16 GiB, as big as the whole model. That is why the fourth test user had to wait.
+2. **Most users are not at the maximum all the time.** The engine gives memory in small blocks as each request grows, so the real limit is the **sum** of tokens in flight. If the average request holds 1,500 tokens, the same H100 serves ~270 requests.
+3. **The model choice changes the price.** Llama 2 7B (MHA) needs 512 KiB per token and fits ~26 users at 4k on an 80 GB A100 with ~55 GB free. Llama-3.1-8B (GQA) fits ~102 on the same GPU: almost the same model size, 4× the users. Qwen2.5-7B (GQA with only 4 KV heads) needs 56 KiB per token. With the same H100 assumptions (15.2 GB of weights), it fits ~229 users at 4k, ~28 at 32k and ~7 at 128k (128k needs YaRN rope scaling, see the notes above).
+
+For the 128k customer, the plan is FP8 KV cache, prefix caching for the shared repo files, a `--max-model-len` that matches the real need, and a model with a small KV cache per token. Each fix is a factor in the formula. In the next lesson, a new question arrives: why the GPU writes tokens at the speed it does.
+
+---
+
+## 🛠️ Build it
+
+Add to your Part 1 project repo (the benchmark repo of [Lesson 4](first-benchmark.md)):
+
+1. `tools/kv_calc.py`: the script from this lesson.
+2. `docs/kv-cache.md`: this table, filled for the models you benchmark and the GPU you rent:
+
+| Model | KiB/token BF16 | KV pool on my GPU (vLLM log) | My estimate | Max users @ 4k | Max users @ 32k |
+|---|---|---|---|---|---|
+| Qwen/Qwen2.5-1.5B-Instruct | 28 | | | | |
+| Qwen/Qwen2.5-7B-Instruct | 56 | | | | |
+| (your choice) | | | | | |
+
+3. One chart: KV cache per user (GiB, y-axis) vs context length (4k to 128k, x-axis) for Llama-3.1-8B, Qwen2.5-7B and DeepSeek-V3, with a horizontal line at "weights of an 8B model = 16 GB". The crossing point is your blog's headline number.
 
 ---
 
@@ -593,23 +688,6 @@ A strong signal: you **separate capacity from bandwidth**. "The KV cache limits 
 
 ---
 
-## 📏 Deliverable / write the number down
-
-Add to your Week 1-2 benchmark repo:
-
-1. `tools/kv_calc.py`: the script from this page.
-2. `docs/kv-cache.md`: this table, filled for the models you benchmark and the GPU you rent:
-
-| Model | KiB/token BF16 | KV pool on my GPU (vLLM log) | My estimate | Max users @ 4k | Max users @ 32k |
-|---|---|---|---|---|---|
-| Qwen/Qwen2.5-1.5B-Instruct | 28 | | | | |
-| Qwen/Qwen2.5-7B-Instruct | 56 | | | | |
-| (your choice) | | | | | |
-
-3. One chart: KV cache per user (GiB, y-axis) vs context length (4k to 128k, x-axis) for Llama-3.1-8B, Qwen2.5-7B and DeepSeek-V3, with a horizontal line at "weights of an 8B model = 16 GB". The crossing point is your blog's headline number.
-
----
-
 ## 📚 Go deeper
 
 * **GQA:** Ainslie et al., "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints", 2023. [arXiv:2305.13245](https://arxiv.org/abs/2305.13245)
@@ -617,5 +695,5 @@ Add to your Week 1-2 benchmark repo:
 * **MLA:** DeepSeek-AI, "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model", 2024. [arXiv:2405.04434](https://arxiv.org/abs/2405.04434). Also the DeepSeek-V3 technical report, [arXiv:2412.19437](https://arxiv.org/abs/2412.19437).
 * **Sliding window:** "Mistral 7B", Jiang et al., 2023. [arXiv:2310.06825](https://arxiv.org/abs/2310.06825). Gemma 3 technical report (Google DeepMind, 2025) for the 5:1 local/global layout.
 * **Character.ai:** "Optimizing AI Inference at Character.AI", Character.ai research blog, June 2024.
-* **PagedAttention:** Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention", SOSP 2023. [arXiv:2309.06180](https://arxiv.org/abs/2309.06180). The next step after this page, in [vLLM Deep Dive](vllm.md).
-* Next page: [GPU Basics & the Roofline](gpu-basics.md), where bandwidth turns these bytes into tokens per second.
+* **PagedAttention:** Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention", SOSP 2023. [arXiv:2309.06180](https://arxiv.org/abs/2309.06180). The next step after this lesson, in [vLLM Deep Dive](vllm.md).
+* Next lesson: [Lesson 3: GPU Basics & the Roofline](gpu-basics.md), where bandwidth turns these bytes into tokens per second.

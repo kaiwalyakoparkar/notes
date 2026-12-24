@@ -1,19 +1,60 @@
-# Lab: Agent Workloads & Prefix Caching
+# Lesson 7: Lab: Agent Workloads & Prefix Caching
 
-> **Back to:** [vLLM Deep Dive](vllm.md) (prefix caching by block hash, `/metrics`) and [SGLang, llama.cpp & Local](sglang-and-local.md) (RadixAttention). [Latency & Cost Metrics](metrics.md) defined TTFT, ITL, throughput and goodput. [MCP: Tools & Agents](../ai-engineering/mcp.md) and [Harness Engineering](../ai-engineering/harness-engineering.md) showed what an agent sends to the model. This lab measures what that traffic does to a GPU.
+**Part 2: Serving engines** · about 8 hours (2 h reading, 1 h on your Mac, 4-5 h on a rented GPU, 1 h writing) · [previous lesson](sglang-and-local.md) · [next lesson](quantization.md)
 
-**Week 3-4** · about 8 hours (2 h reading, 1 h on your Mac, 4-5 h on a rented GPU, 1 h writing) · After this page you can:
+> **Where you are:** [vLLM Deep Dive](vllm.md) (prefix caching by block hash, `/metrics`) and [SGLang, llama.cpp & Local](sglang-and-local.md) (RadixAttention). [Latency & Cost Metrics](metrics.md) defined TTFT, ITL, throughput and goodput. [MCP: Tools & Agents](../ai-engineering/mcp.md) and [Harness Engineering](../ai-engineering/harness-engineering.md) showed what an agent sends to the model. This lab measures what that traffic does to a GPU.
+
+---
+
+## The story
+
+The finance team sends you the Kettle Agent bill with one question: "Why is it so big, when the agent writes so little?"
+
+You open the request logs. Every turn of every Kettle Agent session starts with the same long prefix: about 7,000-8,000 tokens of system prompt and tool list. Then comes the conversation so far, and then a short new message. The agent writes about 150 tokens per turn, but it sends the whole notebook again every time. In one 10-turn session, the model reads 107,050 tokens and writes 1,500. Most of the money pays for re-reading words that the GPU already read one turn ago.
+
+![The Kettle Agent bill: most input tokens repeat the previous turn](../assets/boards/inference/inf-agent-workloads-story-bill.png)
+
+You already know the fix in theory: prefix caching ([Lesson 5](vllm.md)) and RadixAttention ([Lesson 6](sglang-and-local.md)). The CTO wants proof, not theory. In this lab you build an agent workload that looks like Kettle Agent, turn prefix caching on and off in vLLM, compare SGLang, and hunt the things that silently break the cache. The result is a results table that proves the cache effect. This lab is the Part 2 project.
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| **Agent workload** | The traffic a coding agent sends: many turns, a huge repeated start, short answers, pauses for tools | A guest who orders one small dish at a time, and re-reads the whole menu before each order |
+| **Prefix** | The start of a prompt. Here: the system prompt and tool definitions that every turn repeats | The first pages of every notebook |
+| **Prefix cache hit rate** | The share of prompt tokens that the engine found already in the cache | How many pages the cook did not have to rewrite |
+| **Miss tokens** | Prompt tokens that were not in the cache, so the GPU had to prefill them | The pages the cook really had to write |
+| **Prompt caching (providers)** | The same idea sold by Anthropic and OpenAI: cached input tokens cost much less | A discount for pages the kitchen already has |
+| **Cache write / cache read** | Write: the first time a prefix is stored (costs a little more). Read: a later request reuses it (costs much less) | Photocopying a page once, then handing out copies |
+| **Tool pause** | The time the agent waits for a tool (tests, `grep`, a build) between two turns | The guest leaves the table for a phone call |
+| **Eviction** | The engine removes cached blocks to make room for new requests | The notebook is cleared from the shelf while the guest is away |
+| **Cache breaker** | A small prompt change that makes every later token miss the cache | A changed first page that makes every copy useless |
+| **Round-robin / sticky routing** | Round-robin: send each request to the next server in turn. Sticky: send one session to the same server every time | A new waiter for every course, or the same waiter all evening |
+| **Workload generator** | A script that pretends to be many agent sessions, so you can measure a server the same way every time | A test kitchen with robot guests |
+| **Timing side channel** | Learning a secret from how fast a system answers | Guessing what is in the fridge from how fast the cook serves |
+
+---
+
+## What you will be able to do
 
 * Explain why agent traffic is different from chat traffic, with real numbers: prefix size, input-to-output ratio, turns, tool pauses.
 * Do the prompt-caching maths for Anthropic and OpenAI, and for your own GPU.
 * Run a reproducible agent workload generator against vLLM, SGLang, llama-server or Ollama.
 * Run a fair benchmark: vLLM prefix caching on vs off, SGLang radix cache on vs off, same model, GPU, dtype and lengths.
 * Measure the prefix cache hit rate from metrics, and explain the effect on TTFT and throughput.
-* Find and fix the five common cache breakers, and write the Week 3-4 results table and blog post.
+* Find and fix the five common cache breakers, and write the Part 2 results table and blog post.
 
 ---
 
 ## 1. Why agent traffic is different
+
+### Picture it
+
+A chat guest orders one big meal and talks for a while. An agent guest orders one small dish at a time, many times, and before each order reads the whole menu and every earlier order out loud. The kitchen (the GPU) spends most of its time listening, not cooking. That is the Kettle Agent bill from the story.
+
+### How it works
 
 Chat traffic and agent traffic look the same at the API: a list of messages in, text out. On the GPU they are very different.
 
@@ -31,7 +72,7 @@ The consequence: **agent cost is dominated by prefill, and almost all of that pr
 
 ![Anatomy of an agent session](../assets/boards/inference/inf-agent-workloads-anatomy.png)
 
-### A worked session
+### The numbers: a worked session
 
 Take a model coding-agent session with these numbers (they are a design choice for the lab, close to what you will see when you measure a real agent):
 
@@ -69,7 +110,7 @@ These are compute-only estimates. They leave out queueing and the attention cost
 
 ---
 
-## 2. Real examples: what the providers charge, and why
+## 2. In real products: what the providers charge, and why
 
 ### Anthropic prompt caching
 
@@ -92,6 +133,8 @@ Caching:      each turn reads the previous prompt at 0.1 P, writes the new token
 ```
 
 So caching cuts the input bill by about 4-5x for this session. Longer sessions save more, because the cached part keeps growing and the new part stays the same size.
+
+![Prompt caching price maths, turn by turn](../assets/boards/inference/inf-agent-workloads-cache-cost.png)
 
 > 🙋 **Question:** *"Why would a provider give me 90% off? Are they losing money?"*
 >
@@ -168,6 +211,12 @@ prefill tokens: no cache 107,050  with cache 14,350  (7.5x less)
 ---
 
 ## 3. Design: a reproducible agent workload generator
+
+### Picture it
+
+To test a kitchen fairly, you do not wait for real guests. You build a test kitchen with robot guests that order the same dishes, in the same order, with the same pauses, every time you run the test. The script below is those robot guests: each one acts like a Kettle Agent session.
+
+### How it works
 
 `vllm bench serve --dataset-name prefix_repetition` and SGLang's `generated-shared-prefix` dataset test "many requests share a prefix". That is useful, but it is single-turn. Agent traffic is **multi-turn with growing history and pauses**. So we write our own generator, about 130 lines, with only `httpx`.
 
@@ -355,6 +404,10 @@ Write your own numbers down with the date, the Mac model and the Ollama version 
 
 ## 4. The benchmark plan: vLLM vs SGLang, cache on vs off
 
+### Picture it
+
+Four kitchens cook the same robot-guest menu. Only one thing changes between them: the notebook copier (the prefix cache) is switched on or off. The board below shows the four kitchens and the three dinner-rush sizes.
+
 ### What we compare
 
 | Run | Engine | Prefix cache | Purpose |
@@ -365,6 +418,8 @@ Write your own numbers down with the date, the Mac model and the Ollama version 
 | D | SGLang | on (default) | effect of RadixAttention |
 
 Each run at three load levels: 8, 32 and 64 concurrent sessions. Two repeats each. That is 4 x 3 x 2 = 24 runs of a few minutes each.
+
+![The benchmark plan: 24 runs, one change at a time](../assets/boards/inference/inf-agent-workloads-matrix.png)
 
 ### Keep everything else the same
 
@@ -503,6 +558,10 @@ vLLM vs SGLang (runs B vs D): expect similar hit rates and similar large gains o
 
 ## 7. Pitfalls: the five cache breakers
 
+### Picture it
+
+The notebook copier only works when the first pages are exactly the same. One changed word on page 1 (a clock time, a new tool order) and the copier must start again from that page. The board below shows the five ways Kettle Agent's first pages change by accident.
+
 ![Cache breakers](../assets/boards/inference/inf-agent-workloads-cache-breakers.png)
 
 ### 1. Dynamic values at the start
@@ -524,6 +583,8 @@ Anything that rewrites earlier messages breaks the cache from that point. Exampl
 **Fix:** append-only history. When you compact, do it in large steps, so the new prefix stays stable for many turns after.
 
 ### 4. Eviction under memory pressure
+
+![Eviction during a tool pause](../assets/boards/inference/inf-agent-workloads-eviction.png)
 
 The cache uses free KV memory. When many sessions are active, or one session has a long tool pause (a 3-minute test run), LRU eviction removes the idle session's blocks. The next turn pays full prefill. Providers have the same effect with cache lifetimes (5 minutes or 1 hour for Anthropic).
 
@@ -547,7 +608,7 @@ With several replicas, a round-robin (or random) load balancer sends each turn o
 
 Hit rates of 75% vs 96% look close. But the **miss tokens** (the real prefill work) differ by 6x. Always report miss tokens next to the hit rate.
 
-**Fix:** route by session ID or by prefix hash (consistent hashing), with a load check so one hot session does not overload one replica. This is a gateway job, and your home ground: see [The Inference Gateway](gateway.md). Open-source examples: llm-d (prefix-cache-aware scheduling on Kubernetes), the SGLang router (cache-aware policy), NVIDIA Dynamo (KV-aware router). OpenAI's prefix-hash routing and `prompt_cache_key` are the same idea at provider scale.
+**Fix:** route by session ID or by prefix hash (consistent hashing: a way to send the same key to the same server, even when servers are added or removed), with a load check so one hot session does not overload one replica. This is a gateway job, and your home ground: see [The Inference Gateway](gateway.md). Open-source examples: llm-d (prefix-cache-aware scheduling on Kubernetes), the SGLang router (cache-aware policy), NVIDIA Dynamo (KV-aware router). OpenAI's prefix-hash routing and `prompt_cache_key` are the same idea at provider scale.
 
 ### 🧪 Try it yourself: round-robin vs sticky on two replicas
 
@@ -629,9 +690,92 @@ Expected shape: a hit rate of about 90% with no override, lower at 8000 blocks, 
 
 ## 8. Security note: prefix caching can leak information
 
-A cache hit makes TTFT faster. An attacker who shares a server with you can send guesses of your prompt and time the answers. A fast answer means the guessed prefix is in the cache, so someone else sent it. Research papers have demonstrated this timing side channel on shared LLM servers.
+A cache hit makes TTFT faster. An attacker who shares a server with you can send guesses of your prompt and time the answers. This is a timing side channel: a secret leaks through how fast the system answers. A fast answer means the guessed prefix is in the cache, so someone else sent it. Research papers have demonstrated this timing side channel on shared LLM servers.
 
-Mitigations: do not share a prefix cache between tenants who must not see each other. Use separate replicas or a per-tenant salt. Keep only truly public content (the agent's own system prompt and tools) in the shared part. vLLM supports a per-request `cache_salt` that becomes part of the block hash, so requests with different salts never share blocks. Anthropic and OpenAI isolate caches between organizations. Interviewers at multi-tenant GPU clouds like this question.
+Mitigations: do not share a prefix cache between tenants (separate customers on one server) who must not see each other. Use separate replicas or a per-tenant salt. Keep only truly public content (the agent's own system prompt and tools) in the shared part. vLLM supports a per-request `cache_salt` that becomes part of the block hash, so requests with different salts never share blocks. Anthropic and OpenAI isolate caches between organizations. Interviewers at multi-tenant GPU clouds like this question.
+
+---
+
+## How the story ends
+
+You go back to the finance team and the CTO with a table, not a theory. The predictions below come from this lab's maths. Your measured numbers go next to them, from your own runs.
+
+| Question from the bill | Prediction (from this lesson) | Where you measure it |
+|---|---|---|
+| How much of each session repeats? | 107,050 prompt tokens in, 1,500 out (~71:1); 87% of prompt tokens are a repeat of the previous turn (93% with a warm shared prefix) | `session_calc.py`, and `prompt_tokens` in the CSV |
+| How much prefill work does the cache remove? | 107,050 -> 14,350 prefill tokens, 7.5x less | `cache_hits.py`: hits / queries, and miss tokens |
+| What does a user feel on late turns? | Turn 10 TTFT on an H100: ~0.44 s with no cache, ~0.025 s on a hit (compute-only) | TTFT turn 2+ p50, runs A vs B and C vs D |
+| What would a provider charge? | ≈ 25% of the no-cache input bill (≈ 18% with a warm prefix) | `cache_read_input_tokens` / `cached_tokens` in `usage` |
+| Does routing matter with 2 replicas? | Sticky 95.7% vs round-robin 90.7% hits, but about 2.2x the miss tokens | the round-robin vs sticky lab |
+
+The table also shows what can go wrong. You found that one timestamp at the top of the system prompt removed the whole gain on your Mac. You found that a round-robin load balancer hides a large cost behind a small change in hit rate. And you found that a small KV cache evicts sessions during their tool pauses.
+
+So you leave Kettle Agent with four rules: stable content first and dynamic values last, tools sorted with JSON keys sorted, append-only history, and sticky or prefix-aware routing at the gateway. The bill now pays mostly for new words. That closes Part 2.
+
+Next, the CTO asks if Kettle can fit a bigger model on the same GPUs. That is [Lesson 8: Quantization](quantization.md).
+
+---
+
+## 🛠️ Build it
+
+This is the Part 2 project: **vLLM vs SGLang under an agent workload, with and without prefix caching.**
+
+### Results table
+
+```text
+results/agent-workload.md
+GPU: ____  driver/CUDA: ____  vLLM: ____  SGLang: ____  model: Qwen/Qwen2.5-7B-Instruct @ <revision>
+dtype: bf16  max len: 32768  KV capacity: vLLM ____ tokens / SGLang ____ tokens
+workload: prefix 7000, +810/turn, 10 turns, max_tokens 150, think 2 s, seed 42
+
+| run | engine | cache | sessions | hit rate | miss tokens | TTFT t1 p50 | TTFT t2+ p50 | TTFT t2+ p99 | ITL p99 | out tok/s | turns/min | preempt |
+|-----|--------|-------|----------|----------|-------------|-------------|--------------|--------------|---------|-----------|-----------|---------|
+| A   | vLLM   | off   | 8        |          |             |             |              |              |         |           |           |         |
+| B   | vLLM   | on    | 8        |          |             |             |              |              |         |           |           |         |
+| C   | SGLang | off   | 8        |          |             |             |              |              |         |           |           |         |
+| D   | SGLang | on    | 8        |          |             |             |              |              |         |           |           |         |
+| ... same for 32 and 64 sessions ...
+| B-ts| vLLM   | on, timestamp first | 32 |   |             |             |              |              |         |           |           |         |
+| B-rr| vLLM x2| on, round-robin     | 16 |   |             |             |              |              |         |           |           |         |
+```
+
+### Charts (every claim needs a chart)
+
+1. **TTFT by turn number** (x = turn 1-10, y = TTFT p50), one line per run A-D at 32 sessions. Shows the cache effect growing with turns.
+2. **Turns per minute vs sessions** (x = 8, 32, 64), one line per run. Shows the throughput gain under load.
+3. **Hit rate and miss tokens** as paired bars for: good layout, timestamp first, round-robin. Shows the pitfalls.
+4. **TTFT p99 vs sessions** with your SLO line (for example 2 s). Read off the goodput: the highest load that meets the SLO, per run.
+
+### Blog outline: "Agents are a prefill problem"
+
+1. **Hook:** "My coding agent reads 70 tokens for every token it writes." Show the session anatomy board and your measured ratio.
+2. **Why:** shared prefix, growing history, short outputs, tool pauses. One paragraph each, with the numbers from section 1.
+3. **The provider view:** Anthropic cache write and read prices, OpenAI automatic caching and prefix routing. The cost maths of one session.
+4. **The GPU view:** prefill FLOPs and KV memory per session, with and without sharing.
+5. **The experiment:** setup table (hardware, versions, fixed settings), the generator design, and a link to the repo.
+6. **Results:** charts 1-4, with one sentence of explanation under each.
+7. **The cache breakers:** your timestamp and round-robin runs, with numbers.
+8. **What I would do in production:** prompt layout rules, sticky or prefix-aware routing at the gateway, KV capacity and FP8, metrics to alert on (hit rate, miss tokens, `kv_cache_usage_perc`, preemptions).
+9. **Limits:** one model, one GPU, synthetic tool results, versions as of the run date.
+
+### Repo layout
+
+```text
+inference-bench/
+  agent/
+    agent_workload.py
+    cache_hits.py
+    session_calc.py
+    run_matrix.sh          # starts each server config, runs N = 8/32/64, restarts between runs
+  results/
+    agent-workload.md
+    raw/*.csv              # one CSV per run from agent_workload.py
+    logs/*.log             # server startup logs (KV capacity lines)
+  charts/
+    plot_agent.py          # pandas + matplotlib: the four charts from the CSVs
+  blog/
+    agents-are-a-prefill-problem.md
+```
 
 ---
 
@@ -690,69 +834,6 @@ Cache hits make TTFT faster, so another tenant can time guesses of your prompt a
 * "Can prefix caching leak data?" Yes, through timing; isolate tenants with separate caches or salts.
 
 **Strong answer shape:** "Agent traffic is prefill-bound: about 70:1 input to output in a typical session, and about 90% of prompt tokens repeat. So the first lever is the prefix cache, and the hit rate depends mostly on prompt layout and routing, not the engine. I would measure miss tokens per turn from `vllm:prefix_cache_hits` and `queries`, fix the prompt so dynamic content is at the end, and route sessions sticky. In my benchmark, turning the cache on cut TTFT for late turns by [your number] and raised turns per minute by [your number] on [GPU]."
-
----
-
-## 📏 Deliverable / write the number down
-
-This is the Week 3-4 deliverable: **vLLM vs SGLang under an agent workload, with and without prefix caching.**
-
-### Results table
-
-```text
-results/agent-workload.md
-GPU: ____  driver/CUDA: ____  vLLM: ____  SGLang: ____  model: Qwen/Qwen2.5-7B-Instruct @ <revision>
-dtype: bf16  max len: 32768  KV capacity: vLLM ____ tokens / SGLang ____ tokens
-workload: prefix 7000, +810/turn, 10 turns, max_tokens 150, think 2 s, seed 42
-
-| run | engine | cache | sessions | hit rate | miss tokens | TTFT t1 p50 | TTFT t2+ p50 | TTFT t2+ p99 | ITL p99 | out tok/s | turns/min | preempt |
-|-----|--------|-------|----------|----------|-------------|-------------|--------------|--------------|---------|-----------|-----------|---------|
-| A   | vLLM   | off   | 8        |          |             |             |              |              |         |           |           |         |
-| B   | vLLM   | on    | 8        |          |             |             |              |              |         |           |           |         |
-| C   | SGLang | off   | 8        |          |             |             |              |              |         |           |           |         |
-| D   | SGLang | on    | 8        |          |             |             |              |              |         |           |           |         |
-| ... same for 32 and 64 sessions ...
-| B-ts| vLLM   | on, timestamp first | 32 |   |             |             |              |              |         |           |           |         |
-| B-rr| vLLM x2| on, round-robin     | 16 |   |             |             |              |              |         |           |           |         |
-```
-
-### Charts (every claim needs a chart)
-
-1. **TTFT by turn number** (x = turn 1-10, y = TTFT p50), one line per run A-D at 32 sessions. Shows the cache effect growing with turns.
-2. **Turns per minute vs sessions** (x = 8, 32, 64), one line per run. Shows the throughput gain under load.
-3. **Hit rate and miss tokens** as paired bars for: good layout, timestamp first, round-robin. Shows the pitfalls.
-4. **TTFT p99 vs sessions** with your SLO line (for example 2 s). Read off the goodput: the highest load that meets the SLO, per run.
-
-### Blog outline: "Agents are a prefill problem"
-
-1. **Hook:** "My coding agent reads 70 tokens for every token it writes." Show the session anatomy board and your measured ratio.
-2. **Why:** shared prefix, growing history, short outputs, tool pauses. One paragraph each, with the numbers from section 1.
-3. **The provider view:** Anthropic cache write and read prices, OpenAI automatic caching and prefix routing. The cost maths of one session.
-4. **The GPU view:** prefill FLOPs and KV memory per session, with and without sharing.
-5. **The experiment:** setup table (hardware, versions, fixed settings), the generator design, and a link to the repo.
-6. **Results:** charts 1-4, with one sentence of explanation under each.
-7. **The cache breakers:** your timestamp and round-robin runs, with numbers.
-8. **What I would do in production:** prompt layout rules, sticky or prefix-aware routing at the gateway, KV capacity and FP8, metrics to alert on (hit rate, miss tokens, `kv_cache_usage_perc`, preemptions).
-9. **Limits:** one model, one GPU, synthetic tool results, versions as of the run date.
-
-### Repo layout
-
-```text
-inference-bench/
-  agent/
-    agent_workload.py
-    cache_hits.py
-    session_calc.py
-    run_matrix.sh          # starts each server config, runs N = 8/32/64, restarts between runs
-  results/
-    agent-workload.md
-    raw/*.csv              # one CSV per run from agent_workload.py
-    logs/*.log             # server startup logs (KV capacity lines)
-  charts/
-    plot_agent.py          # pandas + matplotlib: the four charts from the CSVs
-  blog/
-    agents-are-a-prefill-problem.md
-```
 
 ---
 

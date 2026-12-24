@@ -1,8 +1,46 @@
-# Speculative Decoding
+# Lesson 9: Speculative Decoding
 
-> **Back to:** [Inference Engineering (intro)](../ai-engineering/inference.md#speculative-decoding) gave the junior-chef picture. [Generating Text](../ai-engineering/generation.md) showed the one-token-per-pass loop and sampling with temperature. [GPU Basics & the Roofline](gpu-basics.md) showed that decode uses only a small part of the GPU's compute. [Latency & Cost Metrics](metrics.md) defined TPOT and ITL. This page turns the spare compute into more tokens per second, and shows exactly when it stops working.
+**Part 3: Making it faster** · about 6 hours · [previous lesson](quantization.md) · [next lesson](kernels.md)
 
-**Week 6** · about 6 hours (3 days of 1 h learn + 1 h build) · after this page you can:
+> **You already know:** [Inference Engineering (intro)](../ai-engineering/inference.md#speculative-decoding) gave the junior-chef picture. [Generating Text](../ai-engineering/generation.md) showed the one-token-per-pass loop and sampling with temperature. [Lesson 3: GPU Basics & the Roofline](gpu-basics.md) showed that decode uses only a small part of the GPU's compute. [Lesson 1: Latency & Cost Metrics](metrics.md) defined TPOT and ITL. This lesson turns the spare compute into more tokens per second, and shows exactly when it stops working.
+
+---
+
+## The story
+
+Kettle Agent, the coding agent, has a night shift. Between midnight and 6 a.m. only a few developers use it, so each decode step holds just 1-4 requests. Most of their requests are code edits: "rename this function", "apply this fix to the file". The answer is the whole file again, with a few lines changed.
+
+A user in another time zone files a ticket: "Edits are slow at night. A long file types out line by line." You open the dashboard. The GPU (an H100 running Qwen3-8B) looks almost idle. You do the Lesson 3 sum: one decode step reads all 16.4 GB of weights in about 4.9 ms, but the math takes about 0.017 ms. The chef (the GPU's compute units) is busy about 0.3% of the step. The model writes text that is mostly a copy of the input, and it still writes one token per walk to the pantry.
+
+There must be a way to use the idle chef. There is: let something cheap **guess** the next few tokens, and let the big model **check** all the guesses in one pass. This lesson teaches that trick, and the day it stops working: the daytime peak.
+
+![Night shift: few users, an idle GPU, slow edits](../assets/boards/inference/inf-speculative-decoding-story.png)
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Speculative decoding | A cheap helper guesses several next tokens; the big model checks them all at once | A junior chef preps the next steps; the head chef checks them in one glance |
+| Target model | The big model whose answer you want | The head chef |
+| Drafter (draft model) | Anything that guesses tokens cheaply: a small model, a lookup, an extra head | The junior chef |
+| Draft length k | How many tokens the drafter guesses per step | How many steps the junior chef preps ahead |
+| Verification pass | One forward pass of the big model over all the guesses | The head chef's single glance over the whole tray |
+| Acceptance rate (α) | The chance that one guessed token is kept | How often the junior chef's prep is right |
+| Bonus token | The extra token the big model gives for free when all guesses are kept | The head chef adds the next step while checking |
+| Mean acceptance length | Tokens produced per big-model pass, on average | Dishes finished per glance |
+| Draft cost (c) | Time of one draft token divided by time of one big pass | How long the junior chef takes per step, compared with the head chef |
+| Rejection sampling | A keep-or-redo rule that makes the final text follow the big model's own odds exactly | The head chef's strict checklist |
+| Residual (leftover) distribution | The odds the big model uses to pick a new token after it rejects a guess | The head chef's own choice when the prep was wrong |
+| n-gram / prompt lookup | Guess by copying the words that followed the same words earlier in the prompt | Copying the next line from the recipe already on the counter |
+| EAGLE, Medusa, MTP | Small trained parts on or inside the big model that guess ahead | An apprentice who watches the head chef's hands |
+| Bursty output (ITL) | Tokens arrive in groups (3, then 1, then 5), not one by one | Plates arriving at the table in bunches |
+| Ridge point | The batch size where the bottleneck switches from memory to math | The point where the chef, not the walk to the pantry, becomes the limit |
+
+---
+
+## What you will be able to do
 
 * Explain why checking 5 tokens costs about the same as writing 1, with numbers from the roofline.
 * Run the algorithm by hand on a token example, and compute the expected tokens per step from the acceptance rate.
@@ -12,22 +50,19 @@
 
 ---
 
-## Real examples first
+## Why this lesson matters
 
-Speculative decoding is in many of the fast products you use. The pattern is always the same: something cheap guesses, the big model checks.
+Speculative decoding is in many of the fast products you use. The pattern is always the same: something cheap guesses, the big model checks. Each section below shows a real product that uses the idea.
 
-* **Cursor "fast apply".** When Cursor applies an edit to a file, most of the output is the old file, unchanged. Cursor's 2024 post "Editing Files at 1000 Tokens per Second" describes **speculative edits**: the guesses come from a deterministic algorithm (the existing code), not from a draft model. They report about 1,000 tokens/s on a 70B model, about 13× faster than normal decode of Llama-3-70B.
-* **OpenAI Predicted Outputs.** The Chat Completions API takes a `prediction` parameter. You send the text you expect (for example, the current file), and the model uses it as the draft. The usage object reports `rejected_prediction_tokens`, and you pay for them. This is acceptance rate, visible on your invoice.
-* **Groq.** In late 2024 Groq launched a Llama 70B endpoint with speculative decoding. Artificial Analysis measured about 1,665 output tokens/s, about 6× their earlier 70B speed on the same chips.
-* **Cerebras.** Cerebras serves Llama 70B models at 2,000+ tokens/s. Their changelog warns that with speculative decoding, output speed can vary by up to 20% from the average. The speed depends on how predictable your text is.
-* **DeepSeek-V3.** The model is trained with **multi-token prediction (MTP)** modules. The technical report says the second predicted token is accepted 85-90% of the time, which gives about 1.8× tokens per second.
-* **Google Search.** Google Research wrote that speculative decoding is used in AI Overviews in Search, to answer faster at the same quality.
-
-Kitchen version (from the intro notes): a **junior chef** preps the next few steps. The **head chef** checks all of them in one glance. If step 3 is wrong, the head chef keeps steps 1-2, redoes step 3 himself, and throws away the rest. The dish is exactly what the head chef would make alone. Only the speed changes.
+Kitchen version (from the intro notes): a **junior chef** preps the next few steps. The **head chef** checks all of them in one glance. If step 3 is wrong, the head chef keeps steps 1-2, redoes step 3, and throws away the rest. The dish is exactly what the head chef would make alone. Only the speed changes.
 
 ---
 
-## Part 1: Why it works
+## 1. Why it works
+
+### Picture it
+
+The head chef spends almost every minute walking to the pantry and back. The cooking itself takes a second. So while the head chef is at the counter anyway, checking five prepped steps takes no longer than doing one step. The walk is the cost, not the check.
 
 ### Decode leaves the chef idle
 
@@ -37,7 +72,7 @@ Worked example: **Qwen3-8B** (8.2 B parameters, 16.4 GB in BF16) at batch 1.
 
 * Bytes per step: 16.4 GB. FLOPs per token: about 2 × 8.2 B = 16.4 GFLOP.
 * On an **H100** (3.35 TB/s, ~989 dense BF16 TFLOPS): memory time = 16.4 / 3,350 ≈ **4.9 ms**. Compute time = 16.4 G / 989 T ≈ **0.017 ms**.
-* The tensor cores are busy about **0.3%** of the step.
+* The tensor cores (the GPU's fast matrix-math units) are busy about **0.3%** of the step.
 
 Now give the same step more tokens to process (the draft tokens to verify). The weights are read **once** for all of them, so memory time stays at about 4.9 ms. Only compute time grows:
 
@@ -65,29 +100,35 @@ Speculative (k = 4):             d d d d |T|      4 tiny draft passes + 1 target
 
 > 🙋 **Question:** *"If verification of 5 tokens is nearly free, why not verify 100 drafts every step?"*
 >
-> Two reasons. First, drafts far ahead are rarely right. If each draft token has an 80% chance to be accepted, all of the first 10 are accepted only 0.8^10 ≈ 11% of the time. Tokens after the first rejection are thrown away, so long drafts waste work. Second, the drafts are not free: a draft model costs time per token, and 100 extra positions per request push the target pass toward compute-bound. The best k is usually 2-8 (Part 3 computes it).
+> Two reasons. First, drafts far ahead are rarely right. If each draft token has an 80% chance to be accepted, all of the first 10 are accepted only 0.8^10 ≈ 11% of the time. Tokens after the first rejection are thrown away, so long drafts waste work. Second, the drafts are not free: a draft model costs time per token, and 100 extra positions per request push the target pass toward compute-bound. The best k is usually 2-8 (section 3 computes it).
 
 ---
 
-## Part 2: The algorithm, step by step
+## 2. The algorithm, step by step
+
+### Picture it
+
+The junior chef preps four steps in a row on a tray. The head chef looks at the tray once, from left to right. Every correct step stays. At the first wrong step, the head chef does that step correctly and throws away everything after it. If all four are right, the head chef also adds the next step for free.
 
 ![One speculative step](../assets/boards/inference/inf-speculative-decoding-loop.png)
+
+### How it works
 
 Inputs: the target model M (big), a drafter D (anything that can guess tokens), and a draft length k.
 
 1. **Draft.** D proposes k tokens, one after another: x₁, x₂, …, x_k. If D is a model, it also records its probability q(xᵢ) for each.
 2. **Verify.** M runs **one** forward pass over the context plus x₁…x_k. It gives its own probability p(·) at each of the k + 1 positions.
 3. **Accept or reject, left to right.** For position i, accept xᵢ with probability min(1, p(xᵢ) / q(xᵢ)). With greedy decoding (temperature 0), this means "accept if xᵢ is M's top token".
-4. **On the first rejection,** stop. Sample a replacement token from a corrected distribution (Part 4). Discard all drafts after it.
+4. **On the first rejection,** stop. Sample a replacement token from a corrected distribution (section 4). Discard all drafts after it.
 5. **If all k drafts are accepted,** M's pass already gives the distribution for position k + 1. Sample one **bonus token** from it.
 6. **Update the KV cache.** Keep the KV entries for accepted tokens. Drop the entries for rejected positions (in vLLM, the KV slots are simply overwritten in the next step).
 7. Go to step 1 with the new context.
 
 Every target pass produces **at least 1 token** (the replacement or the bonus) and **at most k + 1 tokens**.
 
-### Worked token example (greedy)
+### The numbers: a worked token example (greedy)
 
-A customer-support bot. Context: `"Thanks for contacting support. Your order"`. k = 4.
+A customer-support bot (like Kettle Help). Context: `"Thanks for contacting support. Your order"`. k = 4.
 
 | Position | Draft token | Target's top token at this position | Result |
 |---|---|---|---|
@@ -122,7 +163,15 @@ Count the tokens per step: step 1 = 3 accepted + 1 bonus = 4. Step 2 = 1 + 1 cor
 
 ---
 
-## Part 3: Acceptance rate and expected tokens per step
+## 3. Acceptance rate and expected tokens per step
+
+### Picture it
+
+Each guess is a step on a ladder. You can only stand on step 3 if steps 1 and 2 held. If each step holds 8 times out of 10, you reach step 1 often, step 2 a bit less, and step 4 only about 4 times in 10. The ladder always gives you the ground floor for free: one token per pass, no matter what.
+
+![Expected tokens per step](../assets/boards/inference/inf-speculative-decoding-geometric.png)
+
+### How it works
 
 The **acceptance rate** α is the probability that one draft token is accepted. Assume (as a simple model) that each draft token is accepted independently with probability α, and that the step stops at the first rejection.
 
@@ -131,6 +180,8 @@ The step yields 1 token for sure, plus 1 more if draft 1 is accepted (probabilit
 ```
 E[tokens per step] = 1 + α + α² + ... + α^k  =  (1 − α^(k+1)) / (1 − α)
 ```
+
+### The numbers
 
 Worked example, α = 0.8, k = 4: (1 − 0.8⁵) / (1 − 0.8) = (1 − 0.328) / 0.2 = **3.36 tokens per target pass**.
 
@@ -152,7 +203,7 @@ Tokens per pass is not speedup. Each step also pays for k draft tokens. Let **c*
 speedup ≈ E[tokens per step] / (1 + k × c) = (1 − α^(k+1)) / ((1 − α) × (1 + k × c))
 ```
 
-This simple model assumes the target pass time does not grow with k (true at low batch, Part 1).
+This simple model assumes the target pass time does not grow with k (true at low batch, section 1).
 
 | α | c | speedup at k = 4 | best k (1-10) and its speedup |
 |---|---|---|---|
@@ -168,7 +219,7 @@ Three lessons for production:
 
 * A **cheaper drafter** (smaller c) allows a longer k. This is why EAGLE (a one-layer head) and n-gram (no model at all) beat a separate 1B draft model in many setups, even with a lower α.
 * α is a property of the **workload**, not of the method alone. The same EAGLE-3 head can show α = 0.8 on code and α = 0.5 on creative writing.
-* Real acceptance is often not independent per position: tokens are easier inside a copied span and harder at its end. Check your own per-position rates against α, α², α³ (Part 7 shows how). Use the formula for intuition and the measured **mean acceptance length** for decisions.
+* Real acceptance is often not independent per position: tokens are easier inside a copied span and harder at its end. Check your own per-position rates against α, α², α³ (section 7 shows how). Use the formula for intuition and the measured **mean acceptance length** for decisions.
 
 ### 🧪 Try it yourself: find the best k for your α and c
 
@@ -194,11 +245,17 @@ Expected output: 20 lines. For example `alpha=0.6 c=0.1   best k= 3  speedup=1.6
 **What to notice:**
 
 * At low α (0.5) with an expensive drafter (c = 0.2), the best speedup is only 1.25×. Spending a GPU on a draft model for this workload is a poor trade.
-* Pick a measured α from vLLM (Part 7), put it in this script, and compare the predicted speedup with your measured one. A big gap means the target pass is not "free" anymore (batch too large) or the draft is slower than you think.
+* Pick a measured α from vLLM (section 7), put it in this script, and compare the predicted speedup with your measured one. A big gap means the target pass is not "free" anymore (batch too large) or the draft is slower than you think.
 
 ---
 
-## Part 4: Why the output is exactly the same
+## 4. Why the output is exactly the same
+
+### Picture it
+
+The head chef has a strict checklist. If the junior chef preps a dish more often than the head chef would, the head chef keeps it only part of the time. If the junior chef preps it less often than the head chef would, the head chef always keeps it, and also picks it when redoing a wrong step. The two effects balance exactly. Guests get the head chef's menu, with the same odds, every time.
+
+![Why the output is exact](../assets/boards/inference/inf-speculative-decoding-rejection.png)
 
 People often assume speculation trades quality for speed. It does not. With the right accept/reject rule, the tokens come from **exactly** the target's distribution, at any temperature.
 
@@ -208,14 +265,14 @@ Accept a draft token only if it is the target's top token. On the first mismatch
 
 ### Sampling (temperature > 0): rejection sampling
 
-Let p be the target's distribution and q the draft's distribution at one position. The draft sampled token x from q.
+Let p be the target's distribution (its odds for each next token) and q the draft's distribution at one position. The draft sampled token x from q.
 
 1. Accept x with probability **min(1, p(x) / q(x))**.
 2. If rejected, sample a new token from the **residual** distribution: `max(0, p − q)`, normalized to sum to 1.
 
 Why this works, in words: tokens that the draft **under-proposes** (p > q) are always accepted when proposed, and they also get extra probability from the residual. Tokens the draft **over-proposes** (q > p) are accepted only part of the time. The two effects add up to exactly p. The probability of acceptance at one position is `α = Σ min(p(x), q(x))`, which is the "overlap" of the two distributions.
 
-Worked example with 5 tokens:
+### The numbers: a worked example with 5 tokens
 
 | Token | Target p | Draft q | min(p, q) | Residual max(0, p − q) |
 |---|---|---|---|---|
@@ -282,11 +339,15 @@ acceptance rate theory  : 0.750  (= sum of min(p, q))
 
 > 🙋 **Question:** *"If it is mathematically exact, why do I sometimes see slightly different text with speculation on, even at temperature 0?"*
 >
-> The maths is exact; the floating-point arithmetic is not. Verifying 5 positions in one pass uses different kernel shapes and a different order of additions than 5 single-token passes. Two logits that are almost equal can swap order, and greedy decoding then picks a different token. Batching causes the same effect without speculation. The output distribution is still the target's. Some engines also offer **lossy** variants (vLLM's docs list a "FLy verification (lossy)" mode) that accept "close enough" tokens for more speed. Those are no longer exact, so evaluate them like a quantization change.
+> The maths is exact; the floating-point arithmetic is not. Verifying 5 positions in one pass uses different kernel shapes and a different order of additions than 5 single-token passes. Two logits that are almost equal can swap order, and greedy decoding then picks a different token. Batching causes the same effect without speculation. The output distribution is still the target's. Some engines also offer **lossy** variants (vLLM's docs list a "FLy verification (lossy)" mode) that accept "close enough" tokens for more speed. Those are no longer exact, so evaluate them like a quantization change ([Lesson 8](quantization.md)).
 
 ---
 
-## Part 5: Where the drafts come from
+## 5. Where the drafts come from
+
+### Picture it
+
+There are five kinds of junior chef. One is a smaller chef from the same school (a draft model). One copies the next line from the recipe already on the counter (n-gram). The others are apprentices trained to watch the head chef's hands (Medusa, EAGLE) or a skill the head chef learned in training (MTP).
 
 ![Five ways to get draft tokens](../assets/boards/inference/inf-speculative-decoding-methods.png)
 
@@ -298,9 +359,14 @@ A small model of the **same family** with the **same tokenizer**: Qwen3-0.6B for
 
 No model at all. Look at the last n tokens of the output. If the same n tokens appear earlier in the prompt, propose the tokens that followed them there. In vLLM, `prompt_lookup_min` and `prompt_lookup_max` set the n-gram sizes it tries.
 
-This is ideal when the output **copies** the input. Examples: code edits (Cursor-style apply), RAG answers that quote the retrieved chunks (as local0's answers do), summaries with quotes, JSON that repeats field names, and tool calls that echo arguments. It is useless for creative writing. Cost: c ≈ 0, no extra memory.
+This is ideal when the output **copies** the input. Examples: code edits (Cursor-style apply, and Kettle Agent's night edits), RAG answers that quote the retrieved chunks (as local0's answers do), summaries with quotes, JSON that repeats field names, and tool calls that echo arguments. It is useless for creative writing. Cost: c ≈ 0, no extra memory.
 
 **Suffix decoding** extends the idea: it keeps a tree of earlier outputs (across requests, not only the current prompt) and proposes from it. This helps agents that repeat similar outputs. vLLM supports it with `"method": "suffix"`. vLLM's suffix method needs the arctic-inference package (`pip install arctic-inference`); see the docs for your version.
+
+**In real products:**
+
+* **Cursor "fast apply".** When Cursor applies an edit to a file, most of the output is the old file, unchanged. Cursor's 2024 post "Editing Files at 1000 Tokens per Second" describes **speculative edits**: the guesses come from a deterministic algorithm (the existing code), not from a draft model. They report about 1,000 tokens/s on a 70B model, about 13× faster than normal decode of Llama-3-70B.
+* **OpenAI Predicted Outputs.** The Chat Completions API takes a `prediction` parameter. You send the text you expect (for example, the current file), and the model uses it as the draft. The usage object reports `rejected_prediction_tokens`, and you pay for them. This is acceptance rate, visible on your invoice.
 
 ### 3. Medusa heads
 
@@ -308,7 +374,7 @@ This is ideal when the output **copies** the input. Examples: code edits (Cursor
 
 ### 4. EAGLE, EAGLE-2, EAGLE-3
 
-**EAGLE** (Li et al., 2024) trains a small head (about one transformer layer) that drafts at the **feature level**. It reads the target's hidden states from the last step plus the token embedding, and predicts the next hidden state and token. Because it sees the target's own features, it guesses much better than an independent small model, at a very low cost.
+**EAGLE** (Li et al., 2024) trains a small head (about one transformer layer) that drafts at the **feature level**. It reads the target's hidden states (its internal working notes) from the last step plus the token embedding, and predicts the next hidden state and token. Because it sees the target's own features, it guesses much better than an independent small model, at a very low cost.
 
 * **EAGLE-2** makes the draft tree **dynamic**: it expands the branches where the draft is confident.
 * **EAGLE-3** ("training-time test") feeds features from several target layers (low, middle, high) and trains the head on its own predictions, which removes a training/inference mismatch. The paper reports up to about 6.5× speedup in its best settings and about 1.4× over EAGLE-2.
@@ -318,6 +384,10 @@ Ready-made heads exist on Hugging Face, for example `RedHatAI/Qwen3-8B-speculato
 ### 5. MTP (multi-token prediction)
 
 The model itself is **trained** with extra modules that predict tokens further ahead. DeepSeek-V3 has one MTP module that predicts the token after next. At serving time the module is the drafter. The DeepSeek-V3 report gives 85-90% acceptance for that second token and about 1.8× tokens per second. Newer open models (for example some Qwen, GLM and MiMo checkpoints) also ship MTP layers. vLLM uses `"method": "mtp"` for them.
+
+**In real products: DeepSeek-V3.** The model is trained with **multi-token prediction (MTP)** modules. The technical report says the second predicted token is accepted 85-90% of the time, which gives about 1.8× tokens per second. One extra guess that is right almost 9 times in 10 is close to a free second token.
+
+### The methods side by side
 
 | Method | Extra training | Extra GPU memory | Draft cost c | Typical α (approx, measure yours) | Best for |
 |---|---|---|---|---|---|
@@ -334,13 +404,17 @@ The model itself is **trained** with extra modules that predict tokens further a
 
 ---
 
-## Part 6: When it helps and when it hurts
+## 6. When it helps and when it hurts
+
+### Picture it
+
+At night the head chef has one table and plenty of idle time, so checking prep is free. During the dinner rush (remember Lesson 1) the head chef is cooking for 64 tables at once. Now every wrong prep step costs real cooking time, and the junior chef gets in the way.
 
 ![Speculation spends spare compute](../assets/boards/inference/inf-speculative-decoding-batch.png)
 
 ### It helps when
 
-* **The batch is small.** One Claude Code user editing a file, a coding agent in a loop, a single voice call. Decode is far below the ridge point, so verification is almost free (Part 1).
+* **The batch is small.** One Claude Code user editing a file, a coding agent in a loop, a single voice call. Decode is far below the ridge point (the load, roughly the batch size for decode, where the GPU stops waiting on memory and starts waiting on math, from Lesson 3), so verification is almost free (section 1).
 * **The output is predictable.** Code edits, refactors, structured JSON, quotes from context, translation of near-identical text, boilerplate. α is high.
 * **Latency per user matters more than total throughput.** A voice agent has about 300 ms for the first audio and needs the text faster than speech. Speculation cuts TPOT at the same hardware cost.
 * **Temperature is low.** At temperature 0 the target is deterministic, and a good drafter matches it often. At high temperature the target itself is unpredictable, so α falls.
@@ -358,13 +432,19 @@ The model itself is **trained** with extra modules that predict tokens further a
 * vLLM's docs list **dynamic speculative decoding** and **adaptive verification** features that change the draft length at runtime, for example from the batch size or the recent acceptance. Check the docs of your version for the exact options.
 * For **agent platforms**, n-gram or suffix decoding is often enabled by default, because agent outputs repeat tool names, arguments and file content.
 
+### In real products
+
+* **Groq.** In late 2024 Groq launched a Llama 70B endpoint with speculative decoding. Artificial Analysis measured about 1,665 output tokens/s, about 6× their earlier 70B speed on the same chips.
+* **Cerebras.** Cerebras serves Llama 70B models at 2,000+ tokens/s. Their changelog warns that with speculative decoding, output speed can vary by up to 20% from the average. The speed depends on how predictable your text is.
+* **Google Search.** Google Research wrote that speculative decoding is used in AI Overviews in Search, to answer faster at the same quality.
+
 > 🙋 **Question:** *"Does speculative decoding also make TTFT faster?"*
 >
 > No. TTFT is set by prefill, and speculation works only on decode. It can make TTFT slightly **worse**: a draft model must also prefill the prompt (small cost), and EAGLE needs the target's hidden states, which come from the target's prefill anyway. For a long-prompt agent (100k tokens of repo context in Claude Code), prefix caching and chunked prefill matter for TTFT; speculation matters for the long answer that follows.
 
 ---
 
-## Part 7: Speculative decoding in vLLM
+## 7. Speculative decoding in vLLM
 
 All settings go into one JSON flag: `--speculative-config`. The older `--speculative-model` and `--num-speculative-tokens` flags were removed; old blog posts still show them. The examples below use Qwen3-8B, the same model family as local0's Ollama model.
 
@@ -399,11 +479,11 @@ SpecDecoding metrics: Mean acceptance length: 2.87, Accepted throughput: 61.20 t
 
 How to read it:
 
-* **Mean acceptance length** = 1 + accepted / number of drafts. It counts the bonus or correction token, so it is "tokens per target pass", the same quantity as E[tokens per step] in Part 3. Here 1 + 612 / 328 drafts = 2.87.
+* **Mean acceptance length** = 1 + accepted / number of drafts. It counts the bonus or correction token, so it is "tokens per target pass", the same quantity as E[tokens per step] in section 3. Here 1 + 612 / 328 drafts = 2.87.
 * **Avg Draft acceptance rate** = accepted draft tokens / drafted tokens. Here 612 / 984 = 62.2%.
 * **Per-position acceptance rate**: the share of drafts where position 1, 2, 3 was accepted. It falls with position. If the last position is very low (for example below 0.2), reduce `num_speculative_tokens`.
 
-The same data is on the Prometheus endpoint `/metrics` as counters: `vllm:spec_decode_num_drafts`, `vllm:spec_decode_num_draft_tokens`, `vllm:spec_decode_num_accepted_tokens` and `vllm:spec_decode_num_accepted_tokens_per_pos` (with a `position` label). In Prometheus the counters have a `_total` suffix. For a Grafana panel ([Observability](observability.md)):
+The same data is on the Prometheus endpoint `/metrics` as counters: `vllm:spec_decode_num_drafts`, `vllm:spec_decode_num_draft_tokens`, `vllm:spec_decode_num_accepted_tokens` and `vllm:spec_decode_num_accepted_tokens_per_pos` (with a `position` label). In Prometheus the counters have a `_total` suffix. For a Grafana panel ([Lesson 12: Observability](observability.md)):
 
 ```
 # acceptance rate over 5 minutes
@@ -446,7 +526,9 @@ Expected shape: on the `edit` workload, output tokens/s rises clearly with the d
 
 ---
 
-## Part 8: Lab: measure speedup vs batch size
+## 8. Lab: measure speedup vs batch size
+
+This is the lab that answers the Kettle ticket: how much faster are night edits, and at what traffic level must the trick switch off?
 
 ### 🧪 Try it yourself: speedup vs batch size: baseline, n-gram, draft, EAGLE-3
 
@@ -590,7 +672,7 @@ fig.tight_layout(); fig.savefig("spec-speedup.png", dpi=150)
 
 ## Production reality
 
-* **Speculation is a per-workload decision.** A coding-agent pool (low batch, edit-heavy, latency-sensitive) and a batch summarization pool (high batch, throughput-sensitive) want different settings. At a gateway like Gravitee, route by workload type (a header, the API key's plan, or the tool name) to pools with different `--speculative-config`.
+* **Speculation is a per-workload decision.** A coding-agent pool (low batch, edit-heavy, latency-sensitive) and a batch summarization pool (high batch, throughput-sensitive) want different settings. At a gateway like Gravitee, route by workload type (a header, the API key's plan, or the tool name) to pools with different `--speculative-config`. [Lesson 11](gateway.md) builds that gateway.
 * **Monitor acceptance like an SLO.** A prompt-template change or a new customer can drop α and silently remove your speed. Alert on mean acceptance length, not only on TPOT.
 * **Count memory.** A draft model's weights and KV cache reduce the target's KV cache. EAGLE heads and n-gram cost almost nothing.
 * **Bursty streams.** A user sees 4 tokens appear at once, then a pause. For voice agents that synthesize speech from text, the TTS engine must buffer this smoothly.
@@ -599,6 +681,40 @@ fig.tight_layout(); fig.savefig("spec-speedup.png", dpi=150)
 > 🙋 **Question:** *"Groq and Cerebras are already very fast because of their SRAM-based chips. Why do they also need speculative decoding?"*
 >
 > Their chips keep weights in on-chip SRAM, which removes most of the memory-bandwidth wait. But decode is still sequential: token n + 1 needs token n. Each pass still has a fixed cost (moving data between chips, running all layers in order). Speculation gives several tokens per pass, so it multiplies whatever pass speed the hardware has. Groq reported about a 6× speed boost for its 70B endpoint with it (about 1,665 tokens/s). The Cerebras note about speed varying by up to 20% is the acceptance rate showing through.
+
+---
+
+## How the story ends
+
+You run the lab on a rented H100 with Qwen3-8B and fill in the table. Your exact numbers depend on the GPU and the engine version, but the shape matches section 8.
+
+* **Night edits.** On the `edit` workload at concurrency 1, n-gram and EAGLE-3 accept most drafts, because the answer copies the file. In an example run, the n-gram row could show a mean acceptance length near 2.9 and about 2× the baseline output tokens/s (your numbers will differ). That is lower than the formula predicts, because drafting and verification are not completely free. The night user's file now types about twice as fast, on the same GPU, with exactly the same text.
+* **Daytime peak.** As concurrency grows to 16-64, every curve falls toward 1.0×, and some cross below it. At peak, speculation costs throughput.
+* **The decision.** You read the crossover concurrency from the chart. Edit traffic at low load goes to a pool with `--speculative-config` (n-gram, k = 4). Above the crossover, the gateway sends traffic to the baseline pool, so speculation is switched off at peak. A Grafana panel shows the mean acceptance length per workload, with an alert if it drops after a prompt change.
+
+You close the ticket with one chart: speedup vs concurrency, one line per method. Every claim points to a cell in the table.
+
+---
+
+## 🛠️ Build it
+
+Add a speculative decoding section to your benchmark repo (the same repo as the [quantization matrix](quantization.md), the Part 3 project).
+
+**Table template** (one row per method × workload × concurrency):
+
+Header: `GPU ___ · vLLM ___ · target Qwen/Qwen3-8B BF16 · max-model-len 8192 · max_tokens 600 · date ___`
+
+| Method | k | Workload | Concurrency | Output tok/s | Speedup vs baseline | TPOT mean (ms) | Acceptance rate | Mean acceptance length | KV cache tokens at startup |
+|---|---|---|---|---|---|---|---|---|---|
+| baseline | – | edit | 1 | | 1.00× | | – | – | |
+| ngram | 4 | edit | 1 | | | | | | |
+| draft_model (0.6B) | 4 | edit | 1 | | | | | | |
+| eagle3 | 3 | edit | 1 | | | | | | |
+| … | | creative | 1 … 64 | | | | | | |
+
+**Charts:** `spec-speedup.png` (speedup vs concurrency, one line per method, one panel per workload). Add one more: predicted speedup from `best_k.py` with your measured α and c, next to measured speedup at concurrency 1.
+
+**Write down one sentence per method**, each with a cell reference. Example: "EAGLE-3 gives __× on edit at c=1 (mean acceptance length __) and crosses 1.0× at c=__; above that, route to the baseline pool."
 
 ---
 
@@ -650,28 +766,6 @@ Interviewers want to hear the **mechanism and the trade-off**, with numbers:
 * **"Draft model vs EAGLE vs n-gram?"** "Draft model: no training, but c is 0.05-0.2 and it costs memory. EAGLE-3: a one-layer head on the target's features, low c, high α, needs a trained head per target. n-gram: free, perfect for copy-heavy outputs like code edits and RAG, useless for new text."
 * **"How do you know it is working in production?"** "vLLM exports `vllm:spec_decode_num_accepted_tokens` and `vllm:spec_decode_num_draft_tokens`; I graph acceptance rate and mean acceptance length per workload, next to TPOT and ITL p99, and alert when acceptance drops after a prompt change."
 * **Follow-up trap:** "Does it help TTFT?" No, it is a decode optimization; TTFT is prefill.
-
----
-
-## 📏 Deliverable / write the number down
-
-Add a speculative decoding section to your benchmark repo (the same repo as the [quantization matrix](quantization.md)).
-
-**Table template** (one row per method × workload × concurrency):
-
-Header: `GPU ___ · vLLM ___ · target Qwen/Qwen3-8B BF16 · max-model-len 8192 · max_tokens 600 · date ___`
-
-| Method | k | Workload | Concurrency | Output tok/s | Speedup vs baseline | TPOT mean (ms) | Acceptance rate | Mean acceptance length | KV cache tokens at startup |
-|---|---|---|---|---|---|---|---|---|---|
-| baseline | – | edit | 1 | | 1.00× | | – | – | |
-| ngram | 4 | edit | 1 | | | | | | |
-| draft_model (0.6B) | 4 | edit | 1 | | | | | | |
-| eagle3 | 3 | edit | 1 | | | | | | |
-| … | | creative | 1 … 64 | | | | | | |
-
-**Charts:** `spec-speedup.png` (speedup vs concurrency, one line per method, one panel per workload). Add one more: predicted speedup from `best_k.py` with your measured α and c, next to measured speedup at concurrency 1.
-
-**Write down one sentence per method**, each with a cell reference. Example: "EAGLE-3 gives __× on edit at c=1 (mean acceptance length __) and crosses 1.0× at c=__; above that, route to the baseline pool."
 
 ---
 

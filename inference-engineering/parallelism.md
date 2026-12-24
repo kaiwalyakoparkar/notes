@@ -1,8 +1,42 @@
-# Multi-GPU & Disaggregation
+# Lesson 13: Multi-GPU & Disaggregation
 
-> **Back to:** [KV Cache Math](kv-cache.md) gives the bytes per token. [GPU Basics & the Roofline](gpu-basics.md) explains HBM bandwidth and why decode is bandwidth-bound. [vLLM Deep Dive](vllm.md) explains continuous batching and chunked prefill. The intro version is the "L2: when one GPU isn't enough" part of [Inference Engineering](../ai-engineering/inference.md).
+**Part 4: Running it in production** · about 6 hours (3.5 h reading, 2.5 h labs) · [previous lesson](observability.md) · [next lesson](capstone-router.md)
 
-**Week 7-8** · approx 6 hours (3.5 h reading, 2.5 h labs) · after this page you can:
+> **Builds on:** [Lesson 2: KV Cache Math](kv-cache.md) gives the bytes per token. [Lesson 3: GPU Basics & the Roofline](gpu-basics.md) explains HBM bandwidth and why decode is bandwidth-bound. [Lesson 5: vLLM Deep Dive](vllm.md) explains continuous batching and chunked prefill. The intro version is the "L2: when one GPU isn't enough" part of [Inference Engineering](../ai-engineering/inference.md).
+
+---
+
+## The story
+
+A large company wants to buy Kettle Agent for its engineers. Their CTO sends one condition: *"Our engineers do not accept small models. We want a 70B model, Llama-3.1-70B, for 200 engineers at the same time, and it must feel fast."*
+
+You do the first sum on a napkin. Llama-3.1-70B has 70.6 billion parameters. In BF16 (2 bytes per number) that is approx 141 GB of weights. One H100 has 80 GB of HBM (the GPU's own fast memory). **The model does not fit on one GPU.** And the KV cache of 200 engineers needs more memory on top.
+
+![A 70B model for 200 engineers: the book is bigger than the shelf](../assets/boards/inference/inf-parallelism-story.png)
+
+So the model must live on several GPUs, and the GPUs must talk to each other while they work. In this lesson, you learn the ways to split a model, how GPUs talk, and why big teams split prefill and decode into separate pools. At the end, you send the customer a sizing plan: how many GPUs, which layout, what speed and what price.
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Data parallel (replicas) | Full copies of the model, each serving its own requests | More kitchens, each with the whole recipe book |
+| Tensor parallel (TP) | Cut every weight matrix into slices, one slice per GPU | Each chef cooks one part of every dish, then they combine |
+| Pipeline parallel (PP) | Give each GPU a block of whole layers, one after another | An assembly line: station 1 does layers 1-40, station 2 does 41-80 |
+| Expert parallel (EP) | Put different "experts" of a MoE model on different GPUs | Specialist chefs in different rooms |
+| Mixture of Experts (MoE) | A model with many small expert blocks; each token uses only a few | A big team of specialists; each order goes to two of them |
+| Context parallel | Split one very long prompt across GPUs | Several clerks read one huge book, one chapter each |
+| Collective | An operation that all GPUs in a group do together | A group project step |
+| All-reduce | Every GPU adds its numbers, and every GPU gets the same total | Everyone counts a quarter of the votes; all learn the total |
+| All-to-all | Every GPU sends a different piece to every other GPU | Everyone hands each letter to the right person |
+| NCCL | NVIDIA's library that runs these collectives ("nickel") | The postal service between chefs |
+| NVLink / PCIe / InfiniBand | Links between GPUs: inside a server (fast), inside a box (slower), between servers (network) | Hand to hand / a corridor / a delivery van |
+| Bubble | Time when a pipeline stage waits with nothing to do | An idle assembly-line station |
+| Disaggregation | Prefill runs on one pool of GPUs, decode on another | One kitchen preps, another kitchen serves |
+| KV transfer | Moving a request's KV cache from the prefill GPU to the decode GPU | Carrying the guest's notebook to the other kitchen |
+| RDMA | Direct copy from GPU memory to GPU memory over the network, without the CPU | A van that drives from shelf to shelf, no stop at the office |
+
+## What you will be able to do
 
 * Explain data, tensor, pipeline, expert and context parallelism, and the communication each one needs.
 * Describe the NCCL collectives (all-reduce, all-gather, all-to-all) and run them on your Mac.
@@ -14,7 +48,9 @@
 
 ## Why one GPU is not enough
 
-There are three different reasons to use more than one GPU. Name the reason first, because each one has a different fix.
+**Picture it.** A kitchen can be "not enough" in three ways. The recipe book does not fit on the shelf. Or the chef walks too far to the shelf for every page, so each dish is slow. Or the dishes are fine, but there are too many guests. Each problem has a different fix.
+
+**How it works.** There are three different reasons to use more than one GPU. Name the reason first, because each one has a different fix.
 
 | Reason | Real example | Fix |
 |---|---|---|
@@ -39,11 +75,13 @@ In the kitchen: one kitchen has one shelf (HBM). The recipe book for a 70B dish 
 
 ## The five ways to split the work
 
+**Picture it.** You can share the work of a big kitchen in five ways. Open more kitchens with the same book (data parallel). Let every chef cook one slice of every dish, then combine (tensor parallel). Build an assembly line where each station does some of the steps (pipeline parallel). Send each order to a few specialist chefs (expert parallel). Or split one enormous order between several chefs (context parallel).
+
 ![Data, tensor, pipeline and expert parallelism](../assets/boards/inference/inf-parallelism-types.png)
 
 ### Data parallel: copies of the whole model (replicas)
 
-Each GPU (or group of GPUs) holds a full copy of the model and serves its own requests. The copies never talk to each other during a request. The router in front spreads the requests (see [The Inference Gateway](gateway.md)).
+**How it works.** Each GPU (or group of GPUs) holds a full copy of the model and serves its own requests. The copies never talk to each other during a request. The router in front spreads the requests (see [The Inference Gateway](gateway.md)).
 
 * **Communication:** none during inference.
 * **Use it when:** the model fits, and you need more throughput or more failure tolerance.
@@ -118,7 +156,7 @@ A Mixture-of-Experts (MoE) model replaces the feed-forward block of each layer w
 
 This is good for compute and hard for memory. DeepSeek-V3 does the maths of a 37B model per token, but all 671B parameters must be in HBM somewhere, because the next token may pick any expert.
 
-Expert parallel puts different experts on different GPUs. Each MoE layer then needs two **all-to-all** exchanges: send each token to the GPUs that hold its chosen experts (dispatch), then bring the results back (combine). Problems that appear in production:
+Expert parallel puts different experts on different GPUs. Each MoE layer then needs two **all-to-all** exchanges: send each token to the GPUs that hold its chosen experts (dispatch), then bring the results back (combine). **In real products.** Problems that appear in production:
 
 * **Hot experts.** If many tokens pick the same expert, its GPU becomes the slowest member, and every other GPU waits. DeepSeek's serving system replicates hot experts (they call it redundant experts) to balance load.
 * **All-to-all is hard on networks.** Every GPU talks to every other GPU, with small, uneven messages. DeepSeek released DeepEP, a library of all-to-all kernels for this.
@@ -148,7 +186,7 @@ Context parallel cuts the sequence into blocks, one per GPU. Each GPU computes a
 
 The GPUs talk through **NCCL** (NVIDIA Collective Communications Library, pronounced "nickel"). PyTorch, vLLM, SGLang and TensorRT-LLM all call it. It provides **collectives**: operations that all GPUs in a group do together.
 
-Think of 4 students who write a group report.
+**Picture it.** Think of 4 students who write a group report.
 
 | Collective | Group project version | Where inference uses it |
 |---|---|---|
@@ -160,7 +198,9 @@ Think of 4 students who write a group report.
 
 ### How a ring all-reduce works
 
-The standard algorithm puts the GPUs in a ring. Each GPU sends a slice to its neighbour, adds the slice it receives, and passes it on. After `n-1` steps, each GPU holds the total for one slice (that half is a reduce-scatter). After `n-1` more steps, each GPU holds all totals (that half is an all-gather).
+![All-reduce on a ring: everyone ends with the same total](../assets/boards/inference/inf-parallelism-ring.png)
+
+**How it works.** The standard algorithm puts the GPUs in a ring. Each GPU sends a slice to its neighbour, adds the slice it receives, and passes it on. After `n-1` steps, each GPU holds the total for one slice (that half is a reduce-scatter). After `n-1` more steps, each GPU holds all totals (that half is an all-gather).
 
 ```
 4 GPUs, data cut into 4 slices: a b c d
@@ -271,7 +311,11 @@ dist.destroy_process_group()
 
 ## Interconnects: the numbers that decide the layout
 
+**Picture it.** Chefs who stand side by side pass a pan from hand to hand. Chefs in two rooms of one building use a corridor. Chefs in two buildings send a van. The more often two chefs must pass things, the closer they must stand. The kitchen version at the end of this section says the same with numbers.
+
 ![Interconnect bandwidth per GPU](../assets/boards/inference/inf-parallelism-interconnect.png)
+
+**How it works.** Each link has a bandwidth per GPU. The table lists them from the fastest to the slowest.
 
 | Link | Bandwidth per GPU (approx) | Where you find it |
 |---|---|---|
@@ -296,7 +340,9 @@ In the kitchen: chefs in one kitchen pass a pan from hand to hand (NVLink). Two 
 
 ## How to choose TP, PP and the number of replicas
 
-Use this order. Stop at the first step that works.
+**Picture it.** Use the smallest team that can cook the dish, and keep the team in one room. Only when the dish is too big for one room do you build an assembly line between rooms. Then copy the whole team to serve more guests.
+
+**How it works.** Use this order. Stop at the first step that works.
 
 1. **Does the model fit on one GPU, with room for the KV cache of your target batch?** Then use TP = 1 and add replicas. Llama-3.1-8B on an H100: 16 GB weights, approx 50 GB for KV cache.
 2. **If not, use the smallest TP inside one server that fits weights + KV cache.** Use a power of 2 that divides the head counts. Llama-3.1-70B BF16: TP 4 (320 GB). Llama-3.1-70B FP8: TP 2 (160 GB).
@@ -345,7 +391,7 @@ vllm bench serve --model Qwen/Qwen2.5-7B-Instruct --port 8000 \
 
 * TP buys latency. Replicas buy throughput and failure tolerance. Your SLO decides which one you need.
 * On 2 x RTX 4090 (PCIe only), repeat run A. The TP 2 gain at concurrency 1 is smaller or gone. That is the PCIe all-reduce cost from the arithmetic above.
-* Write both results into the deliverable table at the end of this page.
+* Write both results into the table in the Build it section near the end of this lesson.
 
 ---
 
@@ -353,7 +399,11 @@ vllm bench serve --model Qwen/Qwen2.5-7B-Instruct --port 8000 \
 
 ### Why prefill and decode interfere
 
-Prefill and decode have opposite shapes (see [GPU Basics & the Roofline](gpu-basics.md)):
+**Picture it.** One kitchen serves 64 tables, one small dish at a time, every 7 ms. Then a guest orders a 50-page banquet menu, and the chef stops serving everyone else to read it. All 64 tables wait. If a second kitchen reads the banquet menu and only sends the finished notebook across, the 64 tables never notice.
+
+![One long prompt arrives: what the other 64 users feel](../assets/boards/inference/inf-parallelism-interference.png)
+
+**How it works.** Prefill and decode have opposite shapes (see [GPU Basics & the Roofline](gpu-basics.md)):
 
 * **Prefill** processes thousands of tokens in one pass. It is compute-bound. One 8,000-token prefill on Llama-3.1-70B at TP 4 needs approx 2 x 70.6 B x 8,000 = 1.1 PFLOP, approx 0.57 s at 50% of peak.
 * **Decode** processes one token per user per step. It is bandwidth-bound. A step takes 10-30 ms.
@@ -448,7 +498,7 @@ time for 10.5 GB:  IB NDR 50 GB/s  = approx 210 ms (8 NICs in parallel: approx 2
 
 Model design changes this a lot. DeepSeek-V3 uses Multi-head Latent Attention (MLA). It stores one compressed vector of 512 + 64 values per token per layer: (512 + 64) x 61 layers x 2 bytes = approx 70 KB per token in BF16. That is approx 4.7x less than Llama-3.1-70B. A smaller KV cache makes disaggregation cheaper. This is one reason DeepSeek can run prefill and decode on separate, large node groups.
 
-Production systems move the KV cache with RDMA (direct GPU memory to GPU memory over InfiniBand or RoCE), not through the CPU. Libraries for this: NVIDIA NIXL (used by Dynamo and by vLLM's `NixlConnector`), Mooncake's transfer engine, and LMCache.
+**In real products.** Production systems move the KV cache with RDMA (direct GPU memory to GPU memory over InfiniBand or RoCE), not through the CPU. Libraries for this: NVIDIA NIXL (used by Dynamo and by vLLM's `NixlConnector`), Mooncake's transfer engine, and LMCache.
 
 ### The systems
 
@@ -510,9 +560,9 @@ Send a chat request to port 8192, as to any OpenAI-compatible server.
 
 ---
 
-## Worked sizing example: Llama-3.1-70B for 200 concurrent users
+## How the story ends: sizing Llama-3.1-70B for 200 engineers
 
-A real request: an internal coding assistant for a company. 200 engineers use it at the same time at peak.
+Back to the CTO's request. Kettle Agent becomes the company's internal coding assistant on Llama-3.1-70B. 200 engineers use it at the same time at peak. You now have every tool to answer with numbers, step by step.
 
 **Workload (from logs):** average prompt 2,000 tokens, of which 1,500 are a shared system prompt and tool definitions. Average output 500 tokens. A user reads for approx 10 s between requests. **SLO:** TTFT p95 < 2 s, TPOT p95 < 50 ms (20 tokens/s or faster per user). **Hardware:** H100 SXM 80 GB, approx $2.50 per GPU-hour (late 2026, check current price).
 
@@ -588,6 +638,29 @@ vllm bench serve --model meta-llama/Llama-3.1-70B-Instruct --port 8000 \
 
 Run it against one replica at concurrency 100 (normal) and 200 (one replica failed). Write TTFT p95, TPOT p95 and output tokens/s into the table below. A random dataset has no shared prefix, so this is the worst case for prefill. Run the [agent workload](agent-workloads.md) benchmark too, to see the prefix-cache gain.
 
+### The plan you send to the customer
+
+![The plan: one 8 x H100 server, two replicas, TP 4, FP8 weights](../assets/boards/inference/inf-parallelism-sizing.png)
+
+One page, five lines. **Hardware:** one 8 x H100 SXM server. **Layout:** two replicas, each TP 4 inside the NVLink domain, FP8 weights after an eval check against BF16. **Speed:** TPOT approx 16-22 ms against a 50 ms SLO; TTFT safe with prefix caching and session affinity. **Failure:** one replica can carry all 200 engineers. **Price:** approx $20 per hour, approx $1.08 per 1M output tokens at this load. The CTO gets a 70B model that fits, feels fast, and has a number behind every promise.
+
+---
+
+## 🛠️ Build it
+
+Record these numbers in your repo:
+
+| Experiment | TTFT p95 | TPOT p95 | Output tokens/s | GPUs | $/hour |
+|---|---|---|---|---|---|
+| Qwen2.5-7B, TP 2, concurrency 1 | | | | 2 | |
+| Qwen2.5-7B, 2 replicas TP 1, concurrency 1 | | | | 2 | |
+| Qwen2.5-7B, TP 2, concurrency 64 | | | | 2 | |
+| Qwen2.5-7B, 2 replicas TP 1, concurrency 64 (sum) | | | | 2 | |
+| `allreduce_bw.py`: 4 KiB time, 512 MiB bus bandwidth | | | | 2 | |
+| `interference_sim.py`: ITL p99.9 for 3 policies | | | | - | - |
+
+Charts to draw: **TPOT p95 vs concurrency** for TP 2 and for 2 replicas (two lines on one chart), and **all-reduce bus bandwidth vs message size** (log x axis). Write one paragraph: "for my SLO, I choose ... because ...".
+
 ---
 
 ## ✅ Check yourself
@@ -659,23 +732,6 @@ A strong answer shape:
 4. **Disaggregation with trade-offs.** "It removes prefill/decode interference and lets each pool use its own parallelism, at the cost of KV transfer and a second pool. It is worth its cost for long prompts, strict ITL and RDMA networks."
 5. **Close with a measurement.** "Then I benchmark two layouts with the real prompt and output lengths and pick by goodput."
 6. **For the 4090 question:** "Possible with 4-bit quantization and TP 4 or PP over PCIe, but there is no NVLink, so TP all-reduces go over PCIe and through host memory. Expect poor latency. Fine for a demo or batch work, poor for an interactive SLO."
-
----
-
-## 📏 Deliverable / write the number down
-
-Record these numbers in your repo:
-
-| Experiment | TTFT p95 | TPOT p95 | Output tokens/s | GPUs | $/hour |
-|---|---|---|---|---|---|
-| Qwen2.5-7B, TP 2, concurrency 1 | | | | 2 | |
-| Qwen2.5-7B, 2 replicas TP 1, concurrency 1 | | | | 2 | |
-| Qwen2.5-7B, TP 2, concurrency 64 | | | | 2 | |
-| Qwen2.5-7B, 2 replicas TP 1, concurrency 64 (sum) | | | | 2 | |
-| `allreduce_bw.py`: 4 KiB time, 512 MiB bus bandwidth | | | | 2 | |
-| `interference_sim.py`: ITL p99.9 for 3 policies | | | | - | - |
-
-Charts to draw: **TPOT p95 vs concurrency** for TP 2 and for 2 replicas (two lines on one chart), and **all-reduce bus bandwidth vs message size** (log x axis). Write one paragraph: "for my SLO, I choose ... because ...".
 
 ---
 

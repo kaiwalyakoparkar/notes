@@ -1,8 +1,38 @@
-# Agent Inference Economics
+# Lesson 18: Agent Inference Economics
 
-> **Back to:** [Latency & Cost Metrics](metrics.md) defines cost per 1M tokens and goodput. [KV Cache Math](kv-cache.md) gives bytes per token. [Agent Workloads & Prefix Caching](agent-workloads.md) measures cache hits. [The Inference Gateway](gateway.md) is where budgets and routing live. [MCP: Tools & Agents](../ai-engineering/mcp.md) explains what a tool schema is. This page turns all of it into money, and into the two blogs and one talk that are the Month 3 deliverable.
+**Part 5: Going deeper** · about 6-8 hours (3 h reading and arithmetic, 2 h labs, 2-3 h writing your outlines) · [previous lesson](papers.md) · [next lesson](interview-prep.md)
 
-**Month 3** · approx 6-8 hours (3 h reading and arithmetic, 2 h labs, 2-3 h writing your outlines) · after this page you can:
+> **Back to:** [Latency & Cost Metrics](metrics.md) defines cost per 1M tokens and goodput. [KV Cache Math](kv-cache.md) gives bytes per token. [Agent Workloads & Prefix Caching](agent-workloads.md) measures cache hits. [The Inference Gateway](gateway.md) is where budgets and routing live. [MCP: Tools & Agents](../ai-engineering/mcp.md) explains what a tool schema is. This lesson turns all of it into money, and into the two blogs and one talk that are the Part 5 project.
+
+## The story
+
+It is budget season at Kettle. Kettle Agent, the coding agent, runs easy turns on Kettle's own GPUs and sends hard turns to the Claude API, like the local0 v2 router from the [Lesson 14 capstone](capstone-router.md). The API invoice went up again. The team also connected more MCP servers last sprint, and the invoice went up more.
+
+The CFO books 30 minutes with you and asks two questions. *"What does one Kettle Agent task cost?"* And: *"Why does adding MCP servers raise the bill, when nobody uses most of those tools?"* A third question follows, as it always does: *"Would it be cheaper to run everything on our own GPUs?"*
+
+The CFO does not want "it depends". The CFO wants a number per task, the reason it grows, and a rule for when self-hosting wins. In this lesson you turn tokens into GPU-seconds and dollars. Then you turn your answers into two blog posts and a conference talk: the Part 5 project.
+
+![The CFO asks](../assets/boards/inference/inf-economics-story.png)
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Turn | one request to the model and its reply | one course of a meal |
+| Task | all the turns needed to finish one job | the whole meal |
+| Input-heavy | far more tokens go in than come out | a guest who reads the full menu aloud before each bite |
+| Prompt caching | the provider keeps the KV cache of your prompt start for a few minutes, and charges less to reuse it | a notebook left on the shelf for the next course |
+| Cache write | the first time a prefix is stored; priced above normal input | writing a new notebook and renting shelf space |
+| Cache read (hit) | reusing a stored prefix; priced far below normal input | picking the notebook back up |
+| Utilisation | the share of paid GPU time that does useful work | how many hours per night the stove is really cooking |
+| Crossover | the volume where self-hosting and the API cost the same | the point where buying a car beats taking taxis |
+| GPU-second | one GPU busy for one second; a unit of compute cost | one second of stove time |
+| MCP tool schema | the name, description and parameter list of one tool, sent to the model | one page of the menu |
+| Token burn | tokens you pay for on every turn that do no new work | reading the same menu aloud at every course |
+| Tool search / lazy loading | send only the few tools the model needs for this turn | hand over the soup page, not the whole menu |
+| Cost per solved task | money spent divided by tasks that really succeeded | price per meal that the guest actually ate |
+
+## What you will be able to do
 
 - Compute the cost of one agent task from tokens per turn, turns and price, with and without prompt caching.
 - Explain why agents are input-heavy, and why total input grows with the **square** of the number of turns.
@@ -10,15 +40,19 @@
 - Translate MCP tool schemas into tokens, GPU-seconds and dollars at scale, and name five fixes in order of effort.
 - Write two deep blog outlines and a conference talk proposal on this topic, with the charts each one needs.
 
-All API prices on this page come from the Claude API pricing page (Dec 2026). Prices change often: **check current prices** before you publish a number. GPU prices are approx rental prices (late 2026, check current).
+All API prices in this lesson come from the Claude API pricing page (Dec 2026). Prices change often: **check current prices** before you publish a number. GPU prices are approx rental prices (late 2026, check current).
 
 ---
 
-## Part 1: unit economics of an agent task
+## Section 1: unit economics of an agent task
 
 ### The formula
 
-A **turn** is one request to the model: the agent sends the whole context, the model returns some text or a tool call. A **task** is all the turns needed to finish one job (fix a bug, answer a customer, finish a call).
+**Picture it.** A taxi meter has three rates: a flag fee, a price per kilometre, and a price per minute of waiting. An agent bill also has a few rates, and each token falls into one of them. Add up tokens × rate for every turn, and you have the cost of the ride.
+
+![Five price tags for the same token](../assets/boards/inference/inf-economics-price-tags.png)
+
+**How it works.** A **turn** is one request to the model: the agent sends the whole context, the model returns some text or a tool call. A **task** is all the turns needed to finish one job (fix a bug, answer a customer, finish a call).
 
 ```text
 cost(task) = sum over turns of:
@@ -44,6 +78,8 @@ Three things to see in this table before any arithmetic:
 
 ### Why agents are input-heavy
 
+**Picture it.** A guest who must read the whole menu, plus a transcript of every earlier course, out loud before each new bite. Course 40 takes much longer to order than course 1.
+
 A chat user sends a short question and reads a long answer. An agent is the opposite. At every turn it re-sends the whole history: the system prompt, the tool schemas, every earlier message, every earlier tool result. The model then writes a short tool call.
 
 If the context starts at `B` tokens and grows by `d` tokens per turn, then over `T` turns:
@@ -57,6 +93,8 @@ total output      = T x o                             <- grows with T
 Double the number of turns and the input bill roughly **quadruples** (for long sessions). This is why long agent sessions are expensive, and why every coding agent compacts or summarises its context when it gets long.
 
 ![An agent session is mostly re-read input](../assets/boards/inference/inf-economics-agent-tokens.png)
+
+![Twice the turns, more than 3.5 times the input](../assets/boards/inference/inf-economics-quadratic.png)
 
 > 🙋 **Question:** *"Why does the agent re-send everything? Can the model not remember the last turn?"*
 >
@@ -161,6 +199,8 @@ haiku-5.5   input 3,608,000  output 24,000  no cache $  0.37  cached $  0.07
 
 ### API vs self-host: the crossover
 
+**Picture it.** Taxis (the API) charge per trip. Your own car (self-hosting) costs the same every month, whether it drives or stands in the garage. The car wins only if you drive a lot, and only if it can do the trips you need.
+
 Self-hosting turns a per-token cost into a per-hour cost. The GPU costs the same whether it is busy or idle. So the one number that decides everything is **utilisation**: the share of paid GPU time that does useful work.
 
 ```text
@@ -220,9 +260,11 @@ The full decision has more terms than the GPU bill:
 
 ---
 
-## Part 2: MCP token burn
+## Section 2: MCP token burn
 
 ### Tool schemas ride along on every turn
+
+**Picture it.** A restaurant with 20 kitchens, each with a 6-page menu. Before every course, the waiter reads all 120 pages aloud to every guest, even the guests who always order soup. The guest pays for every word read.
 
 An MCP server exposes **tools**. Each tool has a name, a description and a JSON Schema for its parameters. When an agent connects to MCP servers, the client puts every tool's definition into the `tools` field of **every** request. The model needs to see the tools to choose one. The API bills these tokens as normal input. The Claude pricing page also lists a fixed tool-use system prompt of approx 285-290 tokens per request on the newest models when any tool is present.
 
@@ -237,6 +279,8 @@ tool tokens per request = 20 x 6 x 350 = 42,000 tokens
 ![MCP token burn](../assets/boards/inference/inf-economics-mcp-burn.png)
 
 ### From tokens to GPU-seconds
+
+![From 42,000 tool tokens to millions of dollars](../assets/boards/inference/inf-economics-chain.png)
 
 Assume the provider (or you) serves a 70B dense model. Prefill compute for the schemas, if they are **not** cached:
 
@@ -430,9 +474,9 @@ Expected shape: both TTFT values are short, because the warm-up request wrote th
 
 ---
 
-## Part 3: two deep blog outlines
+## Section 3: two deep blog outlines
 
-The Month 3 deliverable asks for two deep blogs. Each outline below lists every section and the chart that section needs. "Every claim needs a chart": no section ships without its chart.
+The Part 5 project asks for two deep blogs. Each outline below lists every section and the chart that section needs. "Every claim needs a chart": no section ships without its chart.
 
 ### Blog 1: "Agent inference economics: why your agent bill grows with the square of its turns"
 
@@ -446,7 +490,7 @@ The Month 3 deliverable asks for two deep blogs. Each outline below lists every 
    - *Chart 3:* total input tokens vs number of turns (measured points + the quadratic fit), log scale optional.
 4. **What a cache hit is on the GPU.** Prefill skipped, KV cache kept in memory, why hits cost 0.05-0.1× and writes cost 1.25-2×. Link to the SGLang/RadixAttention and PagedAttention papers.
    - *Chart 4:* TTFT vs prompt length, cold vs warm cache, measured on vLLM.
-5. **Three workloads, three economics.** Coding agent, support agent, voice agent, using the worked examples on this page with your own measurements.
+5. **Three workloads, three economics.** Coding agent, support agent, voice agent, using the worked examples in this lesson with your own measurements.
    - *Chart 5:* cost per task per workload per model (grouped bars).
 6. **API vs self-host, honestly.** The utilisation formula, Example A and B, the quality trap.
    - *Chart 6:* the crossover chart (monthly cost vs volume), with a shaded band for utilisation 30-70%.
@@ -477,7 +521,7 @@ The Month 3 deliverable asks for two deep blogs. Each outline below lists every 
 
 ---
 
-## Part 4: conference talk proposal
+## Section 4: conference talk proposal
 
 Target conferences: KubeCon + CloudNativeCon (AI / platform track), AI Engineer World's Fair (infrastructure track), PyTorch Conference (inference track). Adjust the abstract length to each CFP.
 
@@ -513,6 +557,54 @@ Target conferences: KubeCon + CloudNativeCon (AI / platform track), AI Engineer 
 - The gateway is the right place for budgets, routing and tool scoping.
 
 **Why this speaker:** I build API gateways for a living (traffic policies, rate limits, quotas at Gravitee), and I built local0, a RAG router behind a gateway that serves a local model and escalates hard questions to a cloud model, and rinne, an eval harness that scores agent workflows against a holdout set. This talk joins the two worlds: gateway engineering and GPU inference economics, with reproducible numbers from my own benchmarks.
+
+---
+
+## How the story ends
+
+You walk into the CFO's office with three numbers and three charts.
+
+**One Kettle Agent task.** A medium bug fix is approx 40 turns. It sends approx 3.6M input tokens and 24,000 output tokens, a ratio of approx 150:1. On Sonnet 5.5 that is $7.46 with no caching and $0.99 with prompt caching: 87% less. The cost grows with the square of the turns, so an 80-turn task sends approx 13M input tokens. Context compaction is a cost control, not only a quality feature.
+
+**Why MCP servers raise the bill.** 20 MCP servers × 6 tools × approx 350 tokens is 42,000 tokens, sent on every turn before the user says anything. Uncached on Sonnet 5.5, that is $0.084 per turn, or approx $105,800 per month for 200 developers. Cached, it is approx $5,300. On Kettle's own GPUs, uncached schemas on a 70B model cost 8.3-16.6 H100-seconds per request. You propose the five fixes in order: cache discipline, tool search, smaller schemas, scoped servers through an MCP gateway, and small-model routing.
+
+**Should Kettle self-host everything?** Against Sonnet, a 70B FP8 replica at $3,650 per month crosses over at approx 240,000 turns per month, but only if the 70B model solves the same tasks. Against Haiku it never wins on token cost in this example. So you keep the mix: easy turns local, hard turns to the API, and you compare models by cost per solved task from the rinne eval.
+
+The CFO asks you to write it up. You write it twice: once as Blog 1 and Blog 2 for engineers, and once as a talk proposal for a conference. That is the Part 5 project below.
+
+---
+
+## 🛠️ Build it
+
+Part 5 project: **2 deep blogs + 1 talk proposal.** Repo layout:
+
+```text
+agent-economics/
+  README.md                    # prices used (with date), GPU prices (with date), assumptions
+  agent_cost.py                # the calculator from this page
+  sessions/                    # anonymised token logs of real agent sessions (turn, input, cached, output)
+  tool_burn_local.py           # Ollama experiment
+  count_tools.py               # exact tool tokens via the API
+  vllm_prefix_itl.py           # cached-is-not-free benchmark
+  results/*.csv
+  charts/                      # every chart named in the two blog outlines
+  blog-1-agent-economics.md
+  blog-2-mcp-token-burn.md
+  talk-proposal.md
+```
+
+Results table template (one row per workload × model):
+
+| Workload | Model | Turns | Input tokens | Cached share | Output tokens | Input:output | Cost no cache | Cost cached | Success rate (eval) | Cost per solved task |
+|---|---|---|---|---|---|---|---|---|---|---|
+| coding agent | | | | | | | | | | |
+| support agent | | | | | | | | | | |
+| voice agent | | | | | | | | | | |
+
+Tool-burn table template:
+
+| Setup | Servers | Tools | Tool tokens per turn | Prefill GPU-s (70B FP8) | $ per 1k turns uncached | $ per 1k turns cached | After tool search |
+|---|---|---|---|---|---|---|---|
 
 ---
 
@@ -573,40 +665,6 @@ Economics questions appear in system-design rounds and in hiring-manager rounds 
 - **MCP specifically:** know that tool definitions are sent every turn, roughly how big they are, and at least two mitigations (tool search / deferred loading, scoping via a gateway).
 
 Strong candidates give a number within 30 seconds and refine it. Weak candidates say "it depends" and stop.
-
----
-
-## 📏 Deliverable / write the number down
-
-Month 3 deliverable: **2 deep blogs + 1 talk proposal.** Repo layout:
-
-```text
-agent-economics/
-  README.md                    # prices used (with date), GPU prices (with date), assumptions
-  agent_cost.py                # the calculator from this page
-  sessions/                    # anonymised token logs of real agent sessions (turn, input, cached, output)
-  tool_burn_local.py           # Ollama experiment
-  count_tools.py               # exact tool tokens via the API
-  vllm_prefix_itl.py           # cached-is-not-free benchmark
-  results/*.csv
-  charts/                      # every chart named in the two blog outlines
-  blog-1-agent-economics.md
-  blog-2-mcp-token-burn.md
-  talk-proposal.md
-```
-
-Results table template (one row per workload × model):
-
-| Workload | Model | Turns | Input tokens | Cached share | Output tokens | Input:output | Cost no cache | Cost cached | Success rate (eval) | Cost per solved task |
-|---|---|---|---|---|---|---|---|---|---|---|
-| coding agent | | | | | | | | | | |
-| support agent | | | | | | | | | | |
-| voice agent | | | | | | | | | | |
-
-Tool-burn table template:
-
-| Setup | Servers | Tools | Tool tokens per turn | Prefill GPU-s (70B FP8) | $ per 1k turns uncached | $ per 1k turns cached | After tool search |
-|---|---|---|---|---|---|---|---|
 
 ---
 

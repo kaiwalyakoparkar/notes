@@ -1,8 +1,45 @@
-# Capstone: local0 v2 Router
+# Lesson 14: Capstone: local0 v2 Router
 
-> **Back to:** [The Inference Gateway](gateway.md) (routing, limits, fallback, the 424 contract), [Observability for Inference](observability.md) (metrics, traces, cost), [vLLM Deep Dive](vllm.md) and [SGLang, llama.cpp & Local](sglang-and-local.md) (the local engine), [Quantization](quantization.md) (which local model fits), and [LLM Evaluation](../ai-engineering/evaluation.md) (eval sets and graders).
+**Part 4: Running it in production** · the Part 4 project · about 24 hours (approx 12 working days at 2 hours per day) · [previous lesson](parallelism.md) · [next lesson](gpu-programming.md)
 
-**Week 7-8 deliverable** · approx 12 working days at 2 hours per day · after this page you can:
+> **Builds on:** [Lesson 11: The Inference Gateway](gateway.md) (routing, limits, fallback, the 424 contract), [Lesson 12: Observability for Inference](observability.md) (metrics, traces, cost), [Lesson 5: vLLM Deep Dive](vllm.md) and [Lesson 6: SGLang, llama.cpp & Local](sglang-and-local.md) (the local engine), [Lesson 8: Quantization](quantization.md) (which local model fits), and [LLM Evaluation](../ai-engineering/evaluation.md) (eval sets and graders).
+
+---
+
+## The story
+
+For thirteen lessons, you fixed Kettle's problems: slow first words, full KV caches, the Black Friday rush, the 3 a.m. page, the 70B model that did not fit. This lesson leaves Kettle. Now you build the same ideas into **your own project**, so you can show it to anyone.
+
+You already have local0 v1. A small Qwen3 model runs on your Mac through Ollama. A FastAPI RAG service answers questions with it. When the small model cannot answer, the service returns HTTP 424, and your Gravitee gateway sends the question to a cloud model. It works. But an interviewer asks three questions, and you have no answer yet:
+
+* *"How do you decide which questions are too hard for the small model?"*
+* *"How do you know a change to that rule does not make the answers worse?"*
+* *"How much money does it save, and when does it stop saving money?"*
+
+![Your project: a small kitchen at home, a caterer on call](../assets/boards/inference/inf-capstone-story.png)
+
+local0 v2 answers all three with numbers. Easy questions stay on the cheap local model. Hard ones escalate to the cloud through the 424 contract. A rinne-style eval gate (scored rounds on a dev set, a holdout set that decides) blocks bad changes. A cost dashboard proves the savings. This is the Part 4 project.
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Router | The service that reads each request and picks who answers it | The head waiter |
+| Route / reason | Where a request went (local or cloud) and why | The ticket on the order: "to caterer, cake too big" |
+| Escalation | Sending a request to the bigger, more expensive cloud model | Calling the caterer |
+| HTTP 424 Failed Dependency | The status code local0 sends to say "the local model cannot do this one" | A note to the manager: "please call the caterer" |
+| Fail open | If the local engine fails, answer from the cloud instead of with an error | The in-house chef is sick, the caterer cooks |
+| Circuit breaker | After a failure, skip the broken engine for a while | A "closed" sign on the in-house kitchen for 30 s |
+| Routing policy | The ordered list of rules that decide the route | The head waiter's rule card |
+| Eval set | A fixed list of questions with checks a script can run | The food critic's fixed menu |
+| Dev / holdout split | Questions you tune on / questions you only use to decide "ship or not" | Practice menu / final exam menu |
+| Eval gate | A script that blocks a change if holdout numbers get worse | The critic who can say "no" |
+| Cost per answered request | Total cost divided by the number of correct answers | Price per meal the guest liked |
+| Crossover (break-even) | The daily volume where a rented GPU becomes cheaper than all-cloud | The day the own kitchen pays for itself |
+| Cascade | Answer locally first, check confidence, escalate if low | Taste the toast before you serve it |
+| SLO budget rule | Escalate when the local queue would make the answer too late | Call the caterer when the line is too long |
+
+## What you will be able to do
 
 * Build an OpenAI-compatible router that streams, routes each request to a local engine or a cloud model, and fails open.
 * Write a routing policy from real signals: prompt length, tenant tier, difficulty, retrieval confidence and SLO budget.
@@ -26,15 +63,17 @@ local0 v2 turns that into an **inference router** that a platform team at a mode
 | No numbers | Metrics, traces and a cost dashboard: cost per answered request, % escalated, TTFT by route |
 | Local engine down = errors | Fail open to the cloud, with a circuit breaker |
 
-Why this project works in interviews: it touches every layer of this section. You can talk about prefill and decode (TTFT by route), the KV cache (prefix caching on the local engine), quantization (which model fits the GPU), the gateway (424, token limits), observability (dashboards) and economics (the cost crossover). And every claim has a chart.
+Why this project works in interviews: it touches every layer of this tutorial. You can talk about prefill and decode (TTFT by route), the KV cache (prefix caching on the local engine), quantization (which model fits the GPU), the gateway (424, token limits), observability (dashboards) and economics (the cost crossover). And every claim has a chart.
 
 **The kitchen version.** The restaurant has a small in-house kitchen (your local GPU or Mac) and a contract with a big catering company across town (the cloud model). The head waiter (the router) reads each order. A toast order goes to the in-house chef. A wedding cake goes to the caterer. When the in-house chef is sick, every order goes to the caterer, and no guest sees an empty plate. The manager (the gateway) holds the money and signs the caterer's bills. Once a month, a food critic tastes a fixed menu (the eval set) before the head waiter changes the rules.
 
-Real products use the same pattern. Cursor, Perplexity and many support platforms route between cheap fast models and expensive strong ones. Research names this **LLM routing** or **model cascades**: RouteLLM (LMSYS, 2024) trained routers on preference data and reported over 85% cost reduction on MT Bench while keeping 95% of GPT-4 quality. FrugalGPT (Stanford, 2023) used cascades with a scorer, and reported large cost cuts at equal accuracy on its benchmarks.
+**In real products.** Real products use the same pattern. Cursor, Perplexity and many support platforms route between cheap fast models and expensive strong ones. Research names this **LLM routing** or **model cascades**: RouteLLM (LMSYS, 2024) trained routers on preference data and reported over 85% cost reduction on MT Bench while keeping 95% of GPT-4 quality. FrugalGPT (Stanford, 2023) used cascades with a scorer, and reported large cost cuts at equal accuracy on its benchmarks.
 
 ---
 
 ## Architecture
+
+**Picture it.** Each person in the restaurant has one job. The manager at the door holds the money and the guest list. The head waiter decides who cooks each order. The in-house chef cooks the easy orders. The caterer cooks the hard ones. A clerk writes everything in the ledger. Nobody does two jobs.
 
 ![local0 v2 architecture](../assets/boards/inference/inf-capstone-architecture.png)
 
@@ -84,7 +123,11 @@ The sketch below supports both with one environment variable. In both modes, the
 
 ## The routing policy
 
-The policy is a function: `decide(request, tenant) -> (route, reason)`. Every reason is a label on a metric, so you can see why each request went where it went. Start with cheap rules. Add learned signals only when the eval set shows the rules fail.
+**Picture it.** The head waiter has a rule card. The cheap, certain questions come first: "is the kitchen open?", "is this a VIP guest?". The harder judgement ("is this dish too difficult for our chef?") comes later. Each time the waiter sends an order out, they write the reason on the ticket.
+
+![decide(): cheap, certain rules first. Every exit has a reason.](../assets/boards/inference/inf-capstone-policy.png)
+
+**How it works.** The policy is a function: `decide(request, tenant) -> (route, reason)`. Every reason is a label on a metric, so you can see why each request went where it went. Start with cheap rules. Add learned signals only when the eval set shows the rules fail.
 
 | Signal | Rule (start values) | Why it works | Cost of the check |
 |---|---|---|---|
@@ -143,7 +186,9 @@ How to choose `MAX_LOCAL_WAITING`: from load test L4, find the queue length wher
 
 ## The router: a minimal FastAPI sketch
 
-This router is approx 100 lines. It was tested against Ollama on a Mac: local route, `424` escalation, `direct` escalation, streaming, fail-open when the local engine is down or the model is missing, and the circuit breaker.
+**Picture it.** To every guest, the restaurant has one front door and one menu. The guest never knows which kitchen cooked the meal. The router speaks the OpenAI API on both sides, so any client and any engine plug in without a change.
+
+**How it works.** This router is approx 100 lines. It was tested against Ollama on a Mac: local route, `424` escalation, `direct` escalation, streaming, fail-open when the local engine is down or the model is missing, and the circuit breaker.
 
 ### 🧪 Try it yourself: run the router on your Mac
 
@@ -325,7 +370,9 @@ In Gravitee, keep the flow from local0 v1: the router is the primary endpoint, a
 
 ## Eval gating: no routing change ships without the holdout
 
-A routing change changes answers. A new local model changes answers. Without an eval gate, you find out from users. The gate is the same idea as rinne: run rounds on a **dev** set while you tune, keep a **holdout** set aside, and use the holdout only to decide "ship or not".
+**Picture it.** Before the head waiter gets a new rule card, a food critic tastes a fixed menu. The critic practises on some dishes (dev) and keeps a sealed envelope of other dishes (holdout). The envelope opens only for the final "yes or no". If the critic saw the envelope while practising, the final test means nothing.
+
+**How it works.** A routing change changes answers. A new local model changes answers. Without an eval gate, you find out from users. The gate is the same idea as rinne: run rounds on a **dev** set while you tune, keep a **holdout** set aside, and use the holdout only to decide "ship or not".
 
 ![The eval gate](../assets/boards/inference/inf-capstone-eval-gate.png)
 
@@ -478,13 +525,15 @@ steps:
 on merge to main: copy candidate.json to baseline.json
 ```
 
-The same gate runs for a **new local model**: point the router at the new engine, score, gate. A quantized model (AWQ, GGUF Q4, FP8) that is 2x faster but fails 5 more holdout items does not ship. That is the "no hand-waving" rule from the [Quantization](quantization.md) page, enforced by a script.
+The same gate runs for a **new local model**: point the router at the new engine, score, gate. A quantized model (AWQ, GGUF Q4, FP8) that is 2x faster but fails 5 more holdout items does not ship. That is the "no hand-waving" rule from [Lesson 8: Quantization](quantization.md), enforced by a script.
 
 ---
 
 ## The cost dashboard
 
-The question the dashboard answers: *"What does one answered request cost, by route, and when does local pay off?"*
+**Picture it.** An own kitchen is like a rented flat: you pay rent every month, full or empty. The caterer is like a taxi: you pay per ride, and nothing when you stay home. A flat is cheaper than taxis only if you use it enough. The crossover is the point where the flat starts to win.
+
+**How it works.** The question the dashboard answers: *"What does one answered request cost, by route, and when does local pay off?"*
 
 ### The cost model
 
@@ -649,7 +698,9 @@ curl -s localhost:8000/metrics | grep -E 'vllm:(num_requests_waiting|kv_cache_us
 
 ## Load test plan
 
-Use two tools. `loadgen.py` from [observability.md](observability.md) measures streaming TTFT and ITL (it works against the router, because the router is OpenAI-compatible). `drill.py` below sends a mix of easy and hard questions and counts routes and errors in 5-second windows: use it for L3 and L5.
+**Picture it.** A fire drill. You do not wait for a real fire to learn that a door is locked. You ring the alarm on a quiet day, watch where people go, and time it. A load test plan is a set of drills: a busy night, an overload, the in-house chef going home sick, the caterer not answering the phone.
+
+**How it works.** Use two tools. `loadgen.py` from [observability.md](observability.md) measures streaming TTFT and ITL (it works against the router, because the router is OpenAI-compatible). `drill.py` below sends a mix of easy and hard questions and counts routes and errors in 5-second windows: use it for L3 and L5.
 
 | # | Scenario | How | Watch | Pass when |
 |---|---|---|---|---|
@@ -725,6 +776,8 @@ t= 20s  cloud=19
 t= 45s  cloud=19
 ```
 
+![The failure drill: the local engine dies, nobody sees an error](../assets/boards/inference/inf-capstone-failopen.png)
+
 **What to notice:**
 
 * There is no `error` column. Every request got an answer, before and after the engine died. That is fail-open.
@@ -775,7 +828,7 @@ One paragraph: what it does, the headline number
 4. **The gate:** dev and holdout, the one change the gate blocked, and what it would have cost.
 5. **The numbers:** the six charts.
 6. **The crossover:** when a rented GPU loses money, and when it wins.
-7. **What I would do at 100x the traffic:** prefix-aware routing across replicas, autoscaling on queue depth, disaggregation for long RAG prompts. Link the pages of this section.
+7. **What I would do at 100x the traffic:** prefix-aware routing across replicas, autoscaling on queue depth, disaggregation for long RAG prompts. Link the lessons of this tutorial.
 
 ### The chart set that proves it works
 
@@ -787,6 +840,57 @@ One paragraph: what it does, the headline number
 | 4 | Cost crossover | Requests per day | Cost per day (all-cloud vs hybrid) | When the GPU is cheaper than cloud (approx 1,600/day in the example) |
 | 5 | Overload behaviour | Concurrency | TTFT p95, with and without the SLO-budget rule | Spill keeps the SLO; queueing does not |
 | 6 | Failure drill | Time (s) | Requests per second by route, stacked | Fail-open works: traffic moves to the cloud and back with no client errors |
+
+---
+
+## How the story ends: three answers with numbers
+
+Go back to the three interview questions from the story. With local0 v2 built, each one has an answer you measured.
+
+1. **"How do you decide which questions are too hard?"** With `decide()`: health, tier, length, keywords, retrieval confidence and the SLO-budget rule, in that order. Every escalation carries a reason label, so one PromQL query shows why each request went to the cloud.
+2. **"How do you know a change does not make answers worse?"** With the gate. Remove `"compare and contrast"` from `HARD_WORDS`, and if the local model fails q05, the holdout pass rate drops and `gate.py` exits with code 1. The change never ships.
+3. **"How much does it save?"** With the cost model. One escalated request costs $0.012. With an L4 at $0.60/hour and 25% escalation, the hybrid breaks even at 1,600 requests/day. At 10,000 requests/day it costs $44.40 against $120.00 for all-cloud. The failure drill shows 0 client errors when the local engine dies.
+
+Your README headline then reads like the example in the outline above: a share of requests served locally, a percent saved against all-cloud at a stated volume, and the holdout pass rate next to the all-cloud pass rate. Every claim has a chart. That is the proof the earlier lessons promised.
+
+---
+
+## 🛠️ Build it
+
+The Part 4 project is the repo plus these numbers:
+
+| Number | All-local | Router v1 (rules) | Router v2 (your best) | All-cloud |
+|---|---|---|---|---|
+| Holdout pass rate | | | | |
+| Escalation share | 0% | | | 100% |
+| Cost per answered request | | | | |
+| TTFT p50 / p95, short prompts | | | | |
+| TTFT p50 / p95, long prompts | | | | |
+| Load test L4: TTFT p95 at concurrency 64 | | | | |
+| Failure drill L5: client errors | | | | |
+
+Repo layout:
+
+```
+local0-v2/
+├── router/
+│   ├── router.py            # the FastAPI router
+│   └── policy.py            # decide(); split out once it grows
+├── eval/
+│   ├── evalset.jsonl        # dev + holdout items
+│   ├── score.py
+│   ├── gate.py
+│   └── results/             # baseline.json, candidate.json, per-release history
+├── loadtest/
+│   ├── loadgen.py
+│   └── prompts_easy.txt, prompts_hard.txt
+├── observability/
+│   ├── docker-compose.yml, prometheus.yml
+│   └── dashboards/local0.json
+├── charts/                  # the six PNGs, plus the notebook that draws them
+├── .github/workflows/eval-gate.yml
+└── README.md
+```
 
 ---
 
@@ -831,7 +935,7 @@ After the first token reaches the client, a different model would start a differ
 7. Which signal makes this an *inference* router and not only a *model* router?
 <details><summary>Answer</summary>
 
-The SLO-budget rule: it reads the local engine's queue and TTFT and spills to the cloud when the local engine cannot meet the latency budget. That is capacity-aware routing, the same idea as admission control in the gateway page.
+The SLO-budget rule: it reads the local engine's queue and TTFT and spills to the cloud when the local engine cannot meet the latency budget. That is capacity-aware routing, the same idea as admission control in the gateway lesson (Lesson 11).
 </details>
 
 ---
@@ -850,45 +954,6 @@ A strong answer shape (60-90 seconds): **the problem** (cloud cost vs local qual
 
 ---
 
-## 📏 Deliverable / write the number down
-
-The Week 7-8 deliverable is the repo plus these numbers:
-
-| Number | All-local | Router v1 (rules) | Router v2 (your best) | All-cloud |
-|---|---|---|---|---|
-| Holdout pass rate | | | | |
-| Escalation share | 0% | | | 100% |
-| Cost per answered request | | | | |
-| TTFT p50 / p95, short prompts | | | | |
-| TTFT p50 / p95, long prompts | | | | |
-| Load test L4: TTFT p95 at concurrency 64 | | | | |
-| Failure drill L5: client errors | | | | |
-
-Repo layout:
-
-```
-local0-v2/
-├── router/
-│   ├── router.py            # the FastAPI router
-│   └── policy.py            # decide(); split out once it grows
-├── eval/
-│   ├── evalset.jsonl        # dev + holdout items
-│   ├── score.py
-│   ├── gate.py
-│   └── results/             # baseline.json, candidate.json, per-release history
-├── loadtest/
-│   ├── loadgen.py
-│   └── prompts_easy.txt, prompts_hard.txt
-├── observability/
-│   ├── docker-compose.yml, prometheus.yml
-│   └── dashboards/local0.json
-├── charts/                  # the six PNGs, plus the notebook that draws them
-├── .github/workflows/eval-gate.yml
-└── README.md
-```
-
----
-
 ## 📚 Go deeper
 
 * Ong et al., *RouteLLM: Learning to Route LLMs with Preference Data* (LMSYS, 2024).
@@ -898,4 +963,4 @@ local0-v2/
 * FastAPI docs: *StreamingResponse*; HTTPX docs: *Streaming responses*.
 * OpenTelemetry GenAI semantic conventions (`open-telemetry/semantic-conventions-genai`).
 * RFC 4918, section 11.4: the definition of `424 Failed Dependency`.
-* The earlier pages of this section, for every number you quote: [Latency & Cost Metrics](metrics.md), [Agent Inference Economics](economics.md).
+* The earlier lessons of this tutorial, for every number you quote: [Latency & Cost Metrics](metrics.md), [Agent Inference Economics](economics.md).

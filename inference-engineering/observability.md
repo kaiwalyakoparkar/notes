@@ -1,8 +1,42 @@
-# Observability for Inference
+# Lesson 12: Observability for Inference
 
-> **Back to:** [Latency & Cost Metrics](metrics.md) defines TTFT, TPOT, ITL and goodput. [vLLM Deep Dive](vllm.md) explains the scheduler, the KV cache blocks and preemption. [The Inference Gateway](gateway.md) uses these metrics for routing, admission control and autoscaling. The earlier intro is the L3 part of [Inference Engineering](../ai-engineering/inference.md).
+**Part 4: Running it in production** · about 6 hours (2.5 h reading, 3.5 h lab) · [previous lesson](gateway.md) · [next lesson](parallelism.md)
 
-**Week 7-8** · approx 6 hours (2.5 h reading, 3.5 h lab) · after this page you can:
+> **Builds on:** [Lesson 1: Latency & Cost Metrics](metrics.md) defines TTFT, TPOT, ITL and goodput. [Lesson 5: vLLM Deep Dive](vllm.md) explains the scheduler, the KV cache blocks and preemption. [Lesson 11: The Inference Gateway](gateway.md) uses these metrics for routing, admission control and autoscaling. The earlier intro is the L3 part of [Inference Engineering](../ai-engineering/inference.md).
+
+---
+
+## The story
+
+Black Friday went well (Lesson 11). Two months later, at 03:00 on a quiet night, your phone wakes you. The on-call alert says: **"Kettle Help feels slow."** A large customer in another time zone says their shoppers wait several seconds for the first word.
+
+You open the dashboard that Kettle has today. Request rate: normal. Error rate: 0%. `nvidia-smi` says every GPU is 100% busy, as always. GPU memory: approx 90% used, as always. Everything is green. Is the GPU really full? Do you need more GPUs at 3 a.m.?
+
+![03:00: "Kettle feels slow". The dashboard says all is fine.](../assets/boards/inference/inf-observability-story.png)
+
+The old dashboard measures the machines, not what users feel. In this lesson, you build the dashboards and alerts that answer "what is wrong?" in minutes: latency percentiles, the queue, the KV cache, preemptions, cache hits, real GPU activity, cost per request and traces. At the end, you come back to this 3 a.m. alert and find the cause in 5 minutes.
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Observability | Seeing inside a running system from the numbers it sends out | The kitchen's window and its order board |
+| Metric | A number measured again and again over time | A thermometer reading every 5 seconds |
+| TTFT | Time from the request to the first token | Time from ordering to the first dish |
+| ITL / TPOT | The gap between two streamed tokens / the average gap for one request | The gap between dishes |
+| Percentile (p95) | The value that 95% of requests are faster than | The wait time of the 95th guest in a line of 100 |
+| Histogram | Counts of requests that fall into fixed time buckets | Sorting guests into "waited under 1 min, under 5 min, ..." |
+| Prometheus | A server that collects metrics from every service every few seconds | A clerk who walks past every kitchen and writes down the counters |
+| PromQL | The query language of Prometheus | The clerk's calculator |
+| Grafana | A tool that draws dashboards from Prometheus data | The wall of screens in the control room |
+| Preemption | The engine stops a running request to free KV memory, and redoes it later | A guest's notebook is taken off the shelf to make room |
+| Prefix cache hit rate | The share of prompt tokens the engine did not need to compute again | How often the notebook was already open |
+| DCGM | NVIDIA's tool that reads real hardware counters from the GPU | A sensor on every chef, not only on the stove |
+| SM | Streaming multiprocessor: one group of GPU cores. An H100 SXM has 132 | One chef |
+| Trace / span | The record of one request across services / one step inside it | A parcel tracking page / one stop of the parcel |
+| Error budget / burn rate | The share of requests that may miss the SLO / how fast you use it up | A monthly allowance / how fast you spend it |
+
+## What you will be able to do
 
 * Name the 12 metrics that tell you if an LLM service is healthy, and read each one from vLLM, llama.cpp and the GPU.
 * Explain why `nvidia-smi` utilisation lies, and which DCGM metrics to use instead.
@@ -14,9 +48,11 @@
 
 ## Why inference needs its own observability
 
-A normal web service has three golden numbers: request rate, error rate and latency. If all three are green, users are usually happy. An LLM service can show all three green while users leave.
+**Picture it.** A restaurant manager checks three things: guests came in, nobody was thrown out, the bill was paid. All three can be fine while every guest waited an hour for the first dish. You need a clock on every table, not only a counter at the door.
 
-A real shape of this failure: a team adds `Current time: 14:03:22` to the top of its system prompt, to help the model with dates. Request rate is the same. Error rate is 0%. Average latency rises a little. But the prefix cache hit rate falls from 85% to 3%, TTFT p95 goes from 0.4 s to 2.1 s, and the GPUs now do 6x more prefill work. Nobody notices for two days, because no dashboard shows the cache.
+**How it works.** A normal web service has three golden numbers: request rate, error rate and latency. If all three are green, users are usually happy. An LLM service can show all three green while users leave.
+
+**In real products.** A real shape of this failure: a team adds `Current time: 14:03:22` to the top of its system prompt, to help the model with dates. Request rate is the same. Error rate is 0%. Average latency rises a little. But the prefix cache hit rate falls from 85% to 3%, TTFT p95 goes from 0.4 s to 2.1 s, and the GPUs now do 6x more prefill work. Nobody notices for two days, because no dashboard shows the cache.
 
 LLM serving needs three more kinds of signal:
 
@@ -38,9 +74,11 @@ The stack has three layers. Each layer has its own source of truth:
 
 ## The life of one request, in metrics
 
+**Picture it.** One guest's evening has parts. They wait at the door for a table (queue). The chef reads their whole order and writes their notebook (prefill). Then the dishes arrive one by one (decode). Each part has its own clock, and each clock is one metric.
+
 ![The life of one request, with the metric for each part](../assets/boards/inference/inf-observability-request-timeline.png)
 
-Every metric on this page measures one part of this timeline:
+**How it works.** Every metric in this lesson measures one part of this timeline:
 
 ```
 arrive      scheduled     first token                                     last token
@@ -129,7 +167,9 @@ curl -s localhost:8000/metrics | grep -E '^vllm:(prompt_tokens_total|generation_
 
 ## GPU metrics, and why nvidia-smi "utilization" lies
 
-`nvidia-smi` shows `GPU-Util`. Its definition is: the percent of time, over the sample period, during which **one or more kernels** ran on the GPU. It does not say how much of the GPU each kernel used.
+**Picture it.** A manager walks past the kitchen once a minute. If any chef is at the stove, the manager writes "busy". One chef cooking alone and 132 chefs cooking together both get "busy". That is the 3 a.m. "100%" from the story.
+
+**How it works.** `nvidia-smi` shows `GPU-Util`. Its definition is: the percent of time, over the sample period, during which **one or more kernels** ran on the GPU. It does not say how much of the GPU each kernel used.
 
 An H100 SXM has 132 streaming multiprocessors (SMs: the groups of cores that do the work). A small kernel that uses 4 SMs for the whole second counts as 100% utilisation. So does a large matrix multiply on all 132. In the kitchen: the manager sees "a chef was at the stove every minute" and writes "100% busy". He does not count that one chef worked and 131 stood still.
 
@@ -204,7 +244,9 @@ dcgmi dmon -e 1002,1004,1005,155 -d 1000    # SM active, tensor active, DRAM act
 
 ## Prometheus: collect it
 
-Prometheus scrapes each target's `/metrics` page every few seconds and stores the time series. A config for two vLLM replicas and the DCGM exporter:
+**Picture it.** A clerk walks past every kitchen every 5 seconds, reads the counters on the wall ("orders started: 10,412", "notebooks on the shelf: 87%") and writes them in a big ledger with the time. Later, anyone can ask the ledger "how fast did orders start between 02:40 and 03:00?".
+
+**How it works.** Prometheus scrapes (reads over HTTP) each target's `/metrics` page every few seconds and stores the time series. A config for two vLLM replicas and the DCGM exporter:
 
 ```yaml
 # prometheus.yml
@@ -254,6 +296,8 @@ sum(rate(vllm:time_to_first_token_seconds_bucket{le="1.0"}[5m]))
   / sum(rate(vllm:time_to_first_token_seconds_count[5m]))
 ```
 
+![Percentiles, buckets, and why the average lies](../assets/boards/inference/inf-observability-histogram.png)
+
 Two rules that catch everyone once:
 
 1. **Take `rate()` of the buckets, then `sum by (le)`, then `histogram_quantile`.** If you drop `le` from the `by`, the query returns nothing useful. If you average quantiles across replicas, the result is mathematically wrong: you cannot average two p95s.
@@ -267,7 +311,9 @@ Two rules that catch everyone once:
 
 ## Grafana: the dashboard panels
 
-Build one dashboard with four rows. Each panel answers a question an on-call engineer asks. The vLLM repository also ships an example Grafana dashboard JSON with its Prometheus example (the folder moves between releases; search the repo for `grafana`).
+**Picture it.** A car dashboard puts speed in the middle, fuel and temperature next to it, and the odometer small in a corner. You see the most important thing first. An inference dashboard does the same: what users feel on top, then how full the kitchen is, then how well it works, then what it costs.
+
+**How it works.** Build one dashboard with four rows. Each panel answers a question an on-call engineer asks. The vLLM repository also ships an example Grafana dashboard JSON with its Prometheus example (the folder moves between releases; search the repo for `grafana`).
 
 | Row | Panel | Query basis | The question it answers |
 |---|---|---|---|
@@ -291,7 +337,9 @@ Build one dashboard with four rows. Each panel answers a question an on-call eng
 
 ## Tracing with OpenTelemetry
 
-Metrics answer "how many and how fast, on average". Traces answer "what happened to *this* request". When a customer says "my request at 14:02 took 12 s", you need the trace: 9 s in the gateway queue, 2.5 s in prefill on replica 3, 0.5 s decode.
+**Picture it.** A parcel tracking page shows every stop: "picked up 09:02, sorting centre 11:40, out for delivery 14:10". A trace is the tracking page of one request. Each stop is a **span**. The shared **trace ID** is the tracking number that every stop writes down.
+
+**How it works.** OpenTelemetry (OTel) is the open standard for traces and metrics that most tools speak. Metrics answer "how many and how fast, on average". Traces answer "what happened to *this* request". When a customer says "my request at 14:02 took 12 s", you need the trace: 9 s in the gateway queue, 2.5 s in prefill on replica 3, 0.5 s decode.
 
 ### The trace of one request
 
@@ -406,7 +454,9 @@ Run `ollama pull qwen2.5:1.5b` first if you do not have the model, then `python 
 
 ## Cost observability
 
-The question every platform team gets: *"What does one request cost us, and who spends the money?"* With an API, the provider sends a bill per token. With your own GPUs, you pay per GPU-hour, busy or idle, and you must divide the bill yourself.
+**Picture it.** Five friends share a holiday house. The rent is the same if the house is full or half empty. Fair sharing splits the rent by how much each friend used, and an empty week still costs rent. Your GPUs are the house: you pay per hour, and you split the bill by tokens.
+
+**How it works.** The question every platform team gets: *"What does one request cost us, and who spends the money?"* With an API, the provider sends a bill per token. With your own GPUs, you pay per GPU-hour, busy or idle, and you must divide the bill yourself.
 
 ### Cost per 1M tokens from live metrics
 
@@ -452,7 +502,11 @@ globex sends 5x fewer requests than acme but costs 30% as much. Its prompts are 
 
 ## Alerts tied to SLOs: burn rate
 
-Alert on what users feel, not on what machines do. "GPU at 100%" is not an incident. "TTFT SLO budget will be gone in 2 days" is.
+**Picture it.** You get a monthly allowance. Spending it evenly is fine. Spending one fifth of it in one night is a problem, even if the month is not over yet. An error budget is an allowance of slow requests. The **burn rate** says how fast you spend it.
+
+![The error budget: an allowance of slow requests](../assets/boards/inference/inf-observability-burn-rate.png)
+
+**How it works.** Alert on what users feel, not on what machines do. "GPU at 100%" is not an incident. "TTFT SLO budget will be gone in 2 days" is.
 
 **The SLO:** 99% of requests have TTFT <= 1.0 s, over 30 days. The **error budget** is the 1% that may be slow. The **burn rate** is how fast you spend it:
 
@@ -463,7 +517,7 @@ burn rate 14.4 -> you use 2% of the 30-day budget in 1 hour (budget gone in appr
 burn rate 6    -> you use 5% of the budget in 6 hours
 ```
 
-The Google SRE Workbook recommends a fast-burn alert (page someone) and a slow-burn alert (open a ticket). Each checks a long window and a short window. The long window proves it is real. The short window proves it is still happening.
+**In real products.** The Google SRE Workbook recommends a fast-burn alert (page someone) and a slow-burn alert (open a ticket). Each checks a long window and a short window. The long window proves it is real. The short window proves it is still happening.
 
 ```yaml
 # slo-rules.yml
@@ -655,7 +709,7 @@ python loadgen.py --concurrency 16 --requests 80
 
 ## Real incident stories
 
-These three shapes happen at every company that serves LLMs. Learn to see them on the dashboard.
+**In real products.** These three shapes happen at every company that serves LLMs. Learn to see them on the dashboard.
 
 ### Incident 1: a prompt change kills the prefix cache
 
@@ -686,6 +740,40 @@ These three shapes happen at every company that serves LLMs. Learn to see them o
 **Cause:** someone started that replica by hand during a debug session, with `--enforce-eager`. That flag turns off CUDA graphs, so every decode step pays the CPU launch cost of each kernel (see [FlashAttention, CUDA Graphs, torch.compile](kernels.md)). Another common cause of the same shape: one GPU runs hot and lowers its clock. Check DCGM power and SM clock for that node.
 
 **Fix:** remove the replica. Make the launch flags part of the deployment config, never manual. Add a per-replica outlier panel: any replica 30% below the fleet median for 15 minutes opens a ticket.
+
+---
+
+## How the story ends: the cause in 5 minutes
+
+Back to 03:00. This time Kettle has the four-row dashboard and the alerts from this lesson. You do not guess. You walk from the user to the hardware.
+
+![Five-minute triage: from "it feels slow" to the cause](../assets/boards/inference/inf-observability-triage.png)
+
+1. **Minute 1, row 1 (user experience).** TTFT p95 went from 0.4 s to 2.1 s. ITL p95 did not move. So the stream is smooth, and the first word is late. The problem is before the first token: queue or prefill.
+2. **Minute 2, row 2 (saturation).** Queue time p95 is near 0. `vllm:num_requests_waiting` is 0 most of the time. KV cache use is normal. No preemptions. The kitchen is not full, so more GPUs will not help.
+3. **Minute 3, row 3 (efficiency).** The prefix cache hit rate fell from 85% to 3% in one step. The step lines up with a deploy marker at 02:40. Prompt tokens computed per second rose approx 6x.
+4. **Minute 4, the diff.** The 02:40 release added `Current time: <timestamp>` as the first line of the system prompt. Every request now starts with a unique token, so no prefix matches. This is Incident 1 from the list above.
+5. **Minute 5, the fix.** Roll back, or move the timestamp to the end of the prompt and send the date, not the second. Within minutes the hit rate climbs back towards 85% and TTFT p95 returns to approx 0.4 s.
+
+`nvidia-smi` said "100%" before, during and after the incident. It never helped. The next morning you add the alert "prefix cache hit rate fell by half compared to the same hour yesterday", so the next prompt change pages someone in minutes, not days.
+
+---
+
+## 🛠️ Build it
+
+This lesson gives the metrics and dashboard for the Part 4 project, the [local0 v2 router](capstone-router.md) in Lesson 14. Record:
+
+| Measurement | Concurrency 1 | 4 | 16 |
+|---|---|---|---|
+| Client TTFT p50 / p95 (ms), from `loadgen.py` | | | |
+| Client ITL p50 / p95 (ms) | | | |
+| Output tokens/s (total) | | | |
+| `llamacpp:requests_deferred` (max during run) | | | |
+| (GPU box) `vllm:kv_cache_usage_perc` max | | | |
+| (GPU box) prefix cache hit rate | | | |
+| (GPU box) cost per 1M output tokens at this load | | | |
+
+Charts to draw: **TTFT p95 vs concurrency** and **output tokens/s vs concurrency** on the same x axis. Export your Grafana dashboard as JSON and commit it to the repo as `dashboards/inference.json`. A screenshot of the dashboard under load goes in the README.
 
 ---
 
@@ -758,24 +846,6 @@ A strong answer shape:
 4. **Alert on SLOs.** "Multi-window burn-rate alerts on the share of requests under the TTFT threshold, plus saturation tickets on KV pressure."
 5. **Cost.** "GPU dollars per hour divided by tokens per hour, split per tenant by weighted tokens at the gateway. Idle time is the real cost driver."
 6. **Tell an incident.** The prefix-cache timestamp story is short and memorable. It proves you know why the metric exists.
-
----
-
-## 📏 Deliverable / write the number down
-
-This page gives the metrics and dashboard for the [local0 v2 router](capstone-router.md). Record:
-
-| Measurement | Concurrency 1 | 4 | 16 |
-|---|---|---|---|
-| Client TTFT p50 / p95 (ms), from `loadgen.py` | | | |
-| Client ITL p50 / p95 (ms) | | | |
-| Output tokens/s (total) | | | |
-| `llamacpp:requests_deferred` (max during run) | | | |
-| (GPU box) `vllm:kv_cache_usage_perc` max | | | |
-| (GPU box) prefix cache hit rate | | | |
-| (GPU box) cost per 1M output tokens at this load | | | |
-
-Charts to draw: **TTFT p95 vs concurrency** and **output tokens/s vs concurrency** on the same x axis. Export your Grafana dashboard as JSON and commit it to the repo as `dashboards/inference.json`. A screenshot of the dashboard under load goes in the README.
 
 ---
 

@@ -1,8 +1,41 @@
-# TensorRT-LLM & Distributed Serving
+# Lesson 16: TensorRT-LLM & Distributed Serving
 
-> **Back to:** [vLLM Deep Dive](vllm.md) and [SGLang, llama.cpp & Local](sglang-and-local.md) cover the two open engines. [Multi-GPU & Disaggregation](parallelism.md) explains tensor, pipeline and expert parallelism as ideas. [PyTorch, CUDA & Triton Basics](gpu-programming.md) shows what a kernel and a trace are. This page covers NVIDIA's own stack and what it takes to run a model across many GPUs and many nodes in production.
+**Part 5: Going deeper** · about 6-8 hours (4 h reading, 2-4 h labs on a rented multi-GPU box) · [previous lesson](gpu-programming.md) · [next lesson](papers.md)
 
-**Month 3** · approx 6-8 hours (4 h reading, 2-4 h labs on a rented multi-GPU box) · after this page you can:
+> **Back to:** [vLLM Deep Dive](vllm.md) and [SGLang, llama.cpp & Local](sglang-and-local.md) cover the two open engines. [Multi-GPU & Disaggregation](parallelism.md) explains tensor, pipeline and expert parallelism as ideas. [PyTorch, CUDA & Triton Basics](gpu-programming.md) shows what a kernel and a trace are. This lesson covers NVIDIA's own stack and what it takes to run a model across many GPUs and many nodes in production.
+
+## The story
+
+Kettle signs its biggest customer so far: a bank. The bank wants Kettle Help, but with three hard rules. It must run in the bank's own data centre. It must run only on the bank's NVIDIA cluster, with a "supported NVIDIA stack". And the bank's risk team picked Llama-3.1-405B in BF16, because that is the model they tested.
+
+The CTO asks you three questions. First: which engine do we use, TensorRT-LLM, vLLM or SGLang? Second: the model is approx 810 GB of weights, and one H100 node holds 640 GB, so how do 16 GPUs on 2 nodes work as one model? Third: what happens when one of those GPUs dies at 3 a.m. during month-end processing?
+
+Remember the gateway from [Lesson 11](gateway.md) and the parallelism ideas from [Lesson 13](parallelism.md). This lesson turns those ideas into a real deployment: NVIDIA's engine and servers, the cables between GPUs, the library that moves data over them, and the Kubernetes object that keeps a 2-node replica alive.
+
+![The bank deal](../assets/boards/inference/inf-tensorrt-and-distributed-story.png)
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| TensorRT-LLM (TRT-LLM) | NVIDIA's own engine for serving LLMs on NVIDIA GPUs | a kitchen built by the oven maker |
+| Engine (TensorRT engine) | in old TRT-LLM, a compiled file made for one GPU type and fixed limits | a meal pre-cooked for one exact table size |
+| In-flight batching | TRT-LLM's name for continuous batching: new requests join between steps | guests sit down at any free seat, any time |
+| Triton Inference Server | an NVIDIA server that hosts many kinds of models in one process | one restaurant with many menus |
+| NVIDIA Dynamo | NVIDIA's framework that runs many LLM engine workers as one cluster | the head office that runs many kitchens |
+| Replica | one full copy of the model that can answer requests | one complete kitchen team |
+| Node | one server machine, usually with 8 GPUs | one building with 8 stoves |
+| NVLink / NVSwitch | very fast direct cables between GPUs inside one node | a hatch between two stoves in the same kitchen |
+| InfiniBand / RoCE | fast network cables between nodes | a delivery van between two buildings |
+| NCCL | NVIDIA's library that moves and adds data across GPUs | the runner who carries dishes between stoves |
+| All-reduce | every GPU sends its part, and every GPU ends with the sum | every cook adds their spice, everyone gets the final mix |
+| LeaderWorkerSet (LWS) | a Kubernetes object that starts and restarts a group of pods as one unit | a banquet team that always works together |
+| TP / PP (tensor / pipeline parallelism) | TP splits each layer across GPUs; PP gives each GPU group a different set of layers | TP: cooks share one dish; PP: an assembly line of stations |
+| DCGM | NVIDIA's tool that watches GPU health (errors, heat, link faults) | a smoke alarm on each stove |
+| Cold start | time from "new machine" to "first answer" | the time to open a new kitchen in the morning |
+| Blast radius | how much capacity you lose when one part fails | how many tables go hungry when one stove breaks |
+
+## What you will be able to do
 
 - Explain what TensorRT-LLM is in late 2026 (PyTorch-based, `trtllm-serve`), what changed since the "build an engine" days, and run it next to vLLM on the same benchmark.
 - Explain the difference between Triton Inference Server and NVIDIA Dynamo, and say when each one fits.
@@ -12,17 +45,21 @@
 
 ---
 
-## Part 1: TensorRT-LLM
+## Section 1: TensorRT-LLM
 
 ### What it is
 
-**TensorRT-LLM** (TRT-LLM) is NVIDIA's open-source library (Apache 2.0) for LLM inference on NVIDIA GPUs. It contains NVIDIA's most tuned kernels for attention, GEMMs, MoE and quantized maths. NVIDIA uses it for its own published benchmark results (for example MLPerf Inference) and inside its packaged containers (NIM).
+**Picture it.** vLLM and SGLang are kitchens built by chefs. TensorRT-LLM is a kitchen built by the company that makes the ovens. It often knows the newest oven's tricks first. But it only works with that company's ovens.
+
+**How it works.** **TensorRT-LLM** (TRT-LLM) is NVIDIA's open-source library (Apache 2.0) for LLM inference on NVIDIA GPUs. It contains NVIDIA's most tuned kernels for attention, GEMMs (large matrix multiplications), MoE (mixture-of-experts layers, Lesson 13) and quantized maths. NVIDIA uses it for its own published benchmark results (for example MLPerf Inference, the industry speed contest) and inside its packaged containers (NIM).
 
 Real example: when NVIDIA launches a new GPU (Hopper in 2022, Blackwell in 2024-2025), the first record-setting LLM numbers usually come from TensorRT-LLM. The kernels for new hardware features (FP8 on Hopper, NVFP4 on Blackwell) often land there first, then appear in vLLM and SGLang (sometimes by direct reuse of NVIDIA kernel libraries).
 
 ### Then: "build an optimized engine"
 
-From 2023 to 2025, using TRT-LLM meant **compiling** the model ahead of time:
+**Picture it.** The old way was like pre-cooking a meal for one exact table: 8 guests, 4 courses, one oven type. It was very fast to serve. But a 9th guest or a new oven meant cooking the whole meal again.
+
+From 2023 to 2025, using TRT-LLM meant **compiling** (turning the model into one optimised binary file ahead of time):
 
 1. Convert the Hugging Face checkpoint into TRT-LLM's format (`convert_checkpoint.py`), with optional quantization.
 2. Run `trtllm-build` to compile a **TensorRT engine**: a binary file optimised for one GPU type, one tensor-parallel size, and fixed maximums (max batch size, max input length, max sequence length).
@@ -150,7 +187,11 @@ Expected result (shape, not exact numbers): at concurrency 1 the two engines giv
 
 ---
 
-## Part 2: Triton Inference Server vs NVIDIA Dynamo
+## Section 2: Triton Inference Server vs NVIDIA Dynamo
+
+**Picture it.** One restaurant with many menus (Triton Inference Server) is a different business from a head office that runs a chain of identical kitchens (Dynamo). Both come from the same company, and one of them shares a name with a kernel language.
+
+![Five NVIDIA-world names](../assets/boards/inference/inf-tensorrt-and-distributed-names.png)
 
 Two NVIDIA products have confusing names. Fix them in your head first:
 
@@ -166,13 +207,15 @@ Two NVIDIA products have confusing names. Fix them in your head first:
 | Key features | model repository, ensembles (pipelines of models), HTTP/gRPC (KServe protocol), model versioning | **disaggregated prefill/decode**, **KV-cache-aware router**, **NIXL** (fast KV transfer between GPUs, CPU and storage), KV block manager (offload KV to CPU/SSD), a planner that resizes prefill and decode pools |
 | Where it fits | an existing multi-model platform; non-LLM models next to LLMs | large LLM fleets where cache hits and prefill/decode balance drive cost |
 
-Real example: a voice-AI company serves an ASR model, a small LLM and a TTS model. Triton Inference Server with an ensemble keeps all three in one server with one API. A company that serves one large chat model to millions of users cares about prefix-cache hit rate across hundreds of GPUs. That is Dynamo's problem (and llm-d's, see Part 4).
+Real example: a voice-AI company serves an ASR model, a small LLM and a TTS model. Triton Inference Server with an ensemble keeps all three in one server with one API. A company that serves one large chat model to millions of users cares about prefix-cache hit rate across hundreds of GPUs. That is Dynamo's problem (and llm-d's, see Section 4).
 
 **NIM** (NVIDIA Inference Microservices) is a third name: prebuilt containers per model that pick an engine (TRT-LLM, vLLM or SGLang) and a tuned configuration for the GPU. It is part of NVIDIA AI Enterprise (paid support). For an interview, know that it exists and that it packages the engines above.
 
 ---
 
-## Part 3: TRT-LLM vs vLLM vs SGLang, honestly
+## Section 3: TRT-LLM vs vLLM vs SGLang, honestly
+
+**Picture it.** Three good kitchens, all with the same basic equipment. You do not pick by the brochure. You cook your own menu in each kitchen for one evening and count the plates.
 
 All three are open source (Apache 2.0), all three serve an OpenAI-compatible API, and all three have continuous batching, paged KV cache, prefix caching, FP8, speculative decoding and multi-GPU support. The differences are in hardware reach, speed of new model support, community and where the team spends its effort.
 
@@ -199,9 +242,11 @@ Real example: a GPU cloud that sells "serverless inference" for 100+ open models
 
 ---
 
-## Part 4: distributed serving end to end
+## Section 4: distributed serving end to end
 
 ### When one GPU is not enough
+
+**Picture it.** Some banquets are too big for one kitchen. You must either shrink the menu (a smaller dtype such as FP8) or split one meal across two buildings, with vans in between. Vans are slow, so you only split when you must.
 
 There are two reasons to use more than one GPU for **one replica** (one copy of the model that serves requests):
 
@@ -222,6 +267,8 @@ Do the fit arithmetic first. Weights = parameters × bytes per parameter:
 The rule from [parallelism.md](parallelism.md): **stay inside one node if you can.** The reason is the interconnect.
 
 ### The interconnect hierarchy
+
+**Picture it.** Inside one kitchen, cooks pass dishes through a hatch (NVLink): very fast. Between buildings, dishes go by van (InfiniBand): approx 9 times slower per GPU, and every trip has a fixed delay. The pantry next to each stove (HBM) is faster than both.
 
 ![How GPUs talk](../assets/boards/inference/inf-tensorrt-and-distributed-fabric.png)
 
@@ -245,7 +292,9 @@ Real example: a 2× RTX 4090 box on Vast.ai is cheap (approx $0.6-1.0/h), but co
 
 ### NCCL: the library behind every multi-GPU step
 
-**NCCL** (NVIDIA Collective Communications Library, said "nickel") implements **collectives**: operations where all GPUs in a group exchange data. Every TP, PP and EP step in vLLM, SGLang and TRT-LLM calls NCCL (or a custom kernel that does the same job for small messages).
+**Picture it.** Tensor parallelism splits every layer across 8 cooks. After each half of a layer, every cook must share their partial result and get the total back. NCCL is the runner who does this, 160 times per decode step for a 70B model.
+
+**How it works.** **NCCL** (NVIDIA Collective Communications Library, said "nickel") implements **collectives**: operations where all GPUs in a group exchange data. Every TP, PP and EP step in vLLM, SGLang and TRT-LLM calls NCCL (or a custom kernel that does the same job for small messages).
 
 | Collective | What it does | Where inference uses it |
 |---|---|---|
@@ -334,6 +383,8 @@ Expected output shape (approx):
 
 ### Multi-node serving with vLLM
 
+**Picture it.** Two buildings cook one banquet. One building (the leader) talks to the guests. The other (the worker) only cooks and sends its part over.
+
 When a replica spans nodes, every node runs part of the model and one node exposes the API. Current vLLM supports this natively (the LeaderWorkerSet example in the vLLM docs uses these flags), and it also supports Ray as the distributed backend:
 
 ```bash
@@ -356,7 +407,11 @@ Operational details that break first in multi-node setups:
 
 ### Kubernetes with LeaderWorkerSet
 
-A normal Kubernetes **Deployment** treats each pod as an independent replica. A multi-node model replica is a **group** of pods that must start together, know each other's addresses, and die together. **LeaderWorkerSet** (LWS) is a Kubernetes SIG Apps project for exactly this: each replica is one leader pod plus N-1 worker pods.
+**Picture it.** A normal Deployment hires single cooks. A multi-node replica is a banquet team: if one member is sick, the whole team stops and starts again together.
+
+![LeaderWorkerSet](../assets/boards/inference/inf-tensorrt-and-distributed-lws.png)
+
+A normal Kubernetes **Deployment** treats each pod (one running container group on one machine) as an independent replica. A multi-node model replica is a **group** of pods that must start together, know each other's addresses, and die together. **LeaderWorkerSet** (LWS) is a Kubernetes SIG Apps project for exactly this: each replica is one leader pod plus N-1 worker pods.
 
 ```yaml
 # Abridged from the vLLM docs' LWS example. Check the docs for the full, current manifest.
@@ -418,6 +473,10 @@ Real example from your own background: in a Gravitee-style setup, the gateway se
 
 ### Model loading time and weight streaming
 
+**Picture it.** Opening a new kitchen in the morning: unlock the doors (pull the image), carry in the recipe books from the warehouse (download the weights), put them on the shelves (copy to GPUs), heat the ovens (warm-up). The carrying takes most of the time.
+
+![Cold start of a 70B replica](../assets/boards/inference/inf-tensorrt-and-distributed-coldstart.png)
+
 Cold start is the time from "new pod scheduled" to "first token served". Autoscaling can only react as fast as cold start. For a 70B model, do the arithmetic per step:
 
 | Step | Example | Approx time |
@@ -446,6 +505,8 @@ Real example: a Black Friday support-bot rush builds over 10-15 minutes. If cold
 
 ### Fault tolerance
 
+**Picture it.** One stove rarely breaks. A city of 1,000 stoves has a broken stove every two days. If 8 stoves cook as one team, one broken stove stops all 8.
+
 GPUs fail often at scale. The best public number comes from Meta's Llama 3 paper: in a 54-day period of pre-training on 16,384 H100 GPUs, there were **419 unexpected interruptions**, and approx 78% were attributed to confirmed or suspected hardware issues (GPUs, HBM, host components, silent data corruption). Training load is harsher than serving load, but use it as an order of magnitude:
 
 ```text
@@ -468,7 +529,9 @@ So a single replica is fairly reliable, but a fleet has a failure every few days
 
 ---
 
-## Part 5: how frontier labs serve, a mental model
+## Section 5: how frontier labs serve, a mental model
+
+**Picture it.** You cannot see inside a famous restaurant chain's kitchens. But you can read their menu prices, their published talks and their job adverts, and draw the kitchen they probably have.
 
 Labs do not publish their full serving stacks. Do not invent private details in an interview. Instead, build a mental model from public patterns and public papers, and say clearly which parts are public.
 
@@ -487,6 +550,52 @@ The layers, from the user inward:
 Public economics, to calibrate your intuition: DeepSeek reported (for one day in Feb 2025) 608B input and 168B output tokens, an average of 226.75 nodes of 8× H800, a daily cost of approx $87,072 at an assumed $2 per GPU-hour, and an average throughput per node of approx 73.7k input tokens/s in prefill or 14.8k output tokens/s in decode. Use these numbers when someone asks "how many GPUs does a big chat service need?". Scale from them, and say they are one company's published numbers.
 
 What you can say in an interview: "From public information, I would expect a global gateway, cache-aware routing, many TP replicas per model, prefill/decode disaggregation for the biggest models, a tiered KV cache, and a batch tier. The details (GPU counts, exact policies) are private, so I would design them from first principles: here is the arithmetic."
+
+---
+
+## How the story ends
+
+You answer the CTO's three questions with numbers.
+
+**Which engine?** The bank is NVIDIA-only, runs one big model, and every % of cost matters. That is decision rule 2: test TRT-LLM next to vLLM on the same box with the same `vllm bench serve` command. You compare the KV cache size each engine logs, not the flag values. Whatever wins, the Kettle gateway stays in front, so you can switch engines later with no client change.
+
+**How do 16 GPUs work as one model?** First the fit arithmetic: 405B in BF16 is approx 810 GB, one H100 node is 640 GB. You offer two options. Option A: the FP8 version (approx 405 GB) on one H100 node, if the bank's quality eval passes. Option B: BF16 on 2 nodes with TP=8 inside each node and PP=2 across nodes. TP stays inside the node because 160 all-reduces per step cost approx 2.3 ms over NVLink but approx 9.9 ms over InfiniBand (numbers for the 70B example). Each 2-node replica is one LeaderWorkerSet group, and the gateway only sees the leader.
+
+**What happens at 3 a.m.?** At the Llama 3 rate (approx 0.00047 failures per GPU per day), one 16-GPU replica loses a GPU approx once every 130 days, and a fleet of 4 such replicas (64 GPUs) approx once a month. When it happens, `RecreateGroupOnPodRestart` restarts the whole group, the gateway retries in-flight requests on another replica, and DCGM alerts the on-call engineer. Each node loads its half of the weights (approx 405 GB). From node-local NVMe at approx 5 GB/s that takes approx 80 s. From Hugging Face at approx 200 MB/s it would take over 30 minutes (the 70B table above gives approx 28 s vs approx 12 min). So you keep the weights on node-local NVMe and keep a warm spare replica. The bank signs.
+
+---
+
+## 🛠️ Build it
+
+Add `engines-compare/` and `distributed/` to your benchmark repo:
+
+```text
+engines-compare/
+  README.md                 # GPU, driver, engine versions, container tags, date, $/h
+  run_trtllm.sh             # exact trtllm-serve command + config.yaml
+  run_vllm.sh               # exact vllm serve command
+  bench.sh                  # the identical 'vllm bench serve' commands, concurrency 1 / 32 / 64
+  results/*.json
+  charts/engines_tpot_ttft.png     # grouped bars: TTFT p50/p95 and TPOT p50 per engine per concurrency
+  charts/engines_throughput.png    # output tokens/s vs concurrency, one line per engine
+distributed/
+  topo.txt                  # nvidia-smi topo -m output for each box
+  allreduce_bench.py
+  results/allreduce_nvlink.csv, allreduce_pcie.csv
+  charts/allreduce_busbw.png        # x = message size (log), y = busbw GB/s, one line per box
+  coldstart.md              # measured cold start per step (image pull, weights, warm-up)
+```
+
+Results table template:
+
+| Engine | Version | Concurrency | TTFT p50 (ms) | TTFT p95 (ms) | TPOT p50 (ms) | Output tok/s | KV cache size (GB / tokens) | Cold start (s) |
+|---|---|---|---|---|---|---|---|---|
+| TRT-LLM | | 1 | | | | | | |
+| vLLM | | 1 | | | | | | |
+| TRT-LLM | | 32 | | | | | | |
+| vLLM | | 32 | | | | | | |
+
+Write two sentences under each chart: what won, by how much, and why you think so (kernel, KV cache size, scheduling).
 
 ---
 
@@ -547,40 +656,6 @@ What interviewers probe:
 - **NVLink vs InfiniBand numbers.** Know approx 900 GB/s per GPU NVLink 4 (both directions), 400 Gb/s ≈ 50 GB/s per NIC, and why small all-reduces are latency-bound.
 
 A strong answer always contains one calculation. "TP across nodes is bad" is weak. "160 all-reduces per step at approx 60 µs each is approx 10 ms, twice the weight-read time" is strong.
-
----
-
-## 📏 Deliverable / write the number down
-
-Add `engines-compare/` and `distributed/` to your benchmark repo:
-
-```text
-engines-compare/
-  README.md                 # GPU, driver, engine versions, container tags, date, $/h
-  run_trtllm.sh             # exact trtllm-serve command + config.yaml
-  run_vllm.sh               # exact vllm serve command
-  bench.sh                  # the identical 'vllm bench serve' commands, concurrency 1 / 32 / 64
-  results/*.json
-  charts/engines_tpot_ttft.png     # grouped bars: TTFT p50/p95 and TPOT p50 per engine per concurrency
-  charts/engines_throughput.png    # output tokens/s vs concurrency, one line per engine
-distributed/
-  topo.txt                  # nvidia-smi topo -m output for each box
-  allreduce_bench.py
-  results/allreduce_nvlink.csv, allreduce_pcie.csv
-  charts/allreduce_busbw.png        # x = message size (log), y = busbw GB/s, one line per box
-  coldstart.md              # measured cold start per step (image pull, weights, warm-up)
-```
-
-Results table template:
-
-| Engine | Version | Concurrency | TTFT p50 (ms) | TTFT p95 (ms) | TPOT p50 (ms) | Output tok/s | KV cache size (GB / tokens) | Cold start (s) |
-|---|---|---|---|---|---|---|---|---|
-| TRT-LLM | | 1 | | | | | | |
-| vLLM | | 1 | | | | | | |
-| TRT-LLM | | 32 | | | | | | |
-| vLLM | | 32 | | | | | | |
-
-Write two sentences under each chart: what won, by how much, and why you think so (kernel, KV cache size, scheduling).
 
 ---
 

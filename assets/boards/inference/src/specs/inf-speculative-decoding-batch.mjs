@@ -8,7 +8,7 @@ const panel = (x, title, used, note, c) => {
   els.push({ type: 'text', x, y: 330, text: note, color: 'white', size: 25 });
 };
 panel(70, 'Batch 1 (one Claude Code user)', 0.03, 'decode uses <1% of the FLOPs at batch 1 (0.3% on an\nH100); checking 5 tokens costs almost nothing extra', 'green');
-panel(1090, 'Batch 64 (Black Friday rush)', 0.3, 'batch 64 already uses ~20-40% of compute; 5 positions\nper request (320 tokens) push it past 100%', 'orange');
+panel(1090, 'Batch 64 (daytime peak)', 0.3, 'batch 64 already uses ~20-40% of compute; 5 positions\nper request (320 tokens) push it past 100%', 'orange');
 els.push({ type: 'line', x1: 960, y1: 150, x2: 960, y2: 400, color: 'grey', dashed: true });
 // axes
 const ox = 200, oy = 850, W = 1400, H = 340;

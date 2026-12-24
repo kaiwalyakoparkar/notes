@@ -1,8 +1,38 @@
-# Interview Prep
+# Lesson 19: Interview Prep
 
-> **Back to:** this page uses every page in the section. If an answer below feels thin, follow its link: [Latency & Cost Metrics](metrics.md), [KV Cache Math](kv-cache.md), [GPU Basics & the Roofline](gpu-basics.md), [vLLM Deep Dive](vllm.md), [SGLang, llama.cpp & Local](sglang-and-local.md), [Quantization](quantization.md), [Speculative Decoding](speculative-decoding.md), [kernels.md](kernels.md), [The Inference Gateway](gateway.md), [Observability](observability.md), [Multi-GPU & Disaggregation](parallelism.md), [TensorRT-LLM & Distributed Serving](tensorrt-and-distributed.md), [The Six Papers](papers.md), [Agent Inference Economics](economics.md).
+**Part 5: Going deeper** · about 10-15 hours spread over the job search (question bank in 2-3 sittings, one system design per day until all three are smooth, mock interviews) · [previous lesson](economics.md) · next lesson: none, this is the last lesson
 
-**Month 3** · approx 10-15 hours spread over the job search (question bank in 2-3 sittings, one system design per day for a week, mock interviews) · after this page you can:
+> **Back to:** this lesson uses every lesson in the section. If an answer below feels thin, follow its link: [Latency & Cost Metrics](metrics.md), [KV Cache Math](kv-cache.md), [GPU Basics & the Roofline](gpu-basics.md), [vLLM Deep Dive](vllm.md), [SGLang, llama.cpp & Local](sglang-and-local.md), [Quantization](quantization.md), [Speculative Decoding](speculative-decoding.md), [kernels.md](kernels.md), [The Inference Gateway](gateway.md), [Observability](observability.md), [Multi-GPU & Disaggregation](parallelism.md), [TensorRT-LLM & Distributed Serving](tensorrt-and-distributed.md), [The Six Papers](papers.md), [Agent Inference Economics](economics.md).
+
+## The story
+
+You joined Kettle as its first inference engineer with no GPU background. Since then you measured TTFT on launch day ([Lesson 1](metrics.md)), fitted KV notebooks on a shelf ([Lesson 2](kv-cache.md)), survived the Black Friday rush behind a gateway ([Lesson 11](gateway.md)), shipped the local0 v2 router ([Lesson 14](capstone-router.md)), and priced the MCP tool burn for the CFO ([Lesson 18](economics.md)).
+
+Now you apply for inference roles outside Kettle: at a model lab, a GPU cloud, a voice-AI company and an agent platform. Each company runs a "loop": a set of interviews on one day or over a few days. The rooms are always similar: a recruiter call, a coding round, a system design, a deep dive, and a hiring-manager talk that ends in an offer.
+
+This lesson is that loop. You learn which role tests what, drill the question bank until every answer starts with a number, run three full system designs, memorise one cheat sheet, and map each lesson's project to public proof. At the end you negotiate with a high anchor and an explicit visa question.
+
+![The interview loop](../assets/boards/inference/inf-interview-prep-story.png)
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| Interview loop | the full set of interviews one company runs for one role | five rooms you walk through, one after another |
+| System design | an interview where you design a whole service on a whiteboard | drawing the floor plan of a new restaurant |
+| Back-of-envelope maths | quick arithmetic with round numbers to get the size of an answer | counting plates and stoves on a napkin |
+| Little's law | items in a system = arrival rate × time each item stays | guests seated = guests per minute × minutes per meal |
+| SLO | a latency or quality target the service promises (for example p95 TTFT < 1 s) | "every plate reaches the table within 10 minutes" |
+| Headroom | extra capacity kept for peaks and failures | spare tables for a busy night |
+| Blast radius | how much capacity one failure takes down | how many tables go hungry when one stove breaks |
+| Endpointing | deciding that a speaker has stopped talking | the waiter noticing the guest has finished ordering |
+| Barge-in | the user starts talking while the agent speaks | a guest who interrupts the waiter |
+| Portfolio | public repos, charts and posts that prove your claims | photos of the dishes you have cooked |
+| Anchor | the first number said in a salary talk; it pulls the deal toward it | the first price on the table at a market |
+| Level / band | the job grade, and the salary range for that grade | the size of the restaurant you will run |
+| Sponsorship | the employer supports your work visa | the owner handles your work permit |
+
+## What you will be able to do
 
 - Name the six kinds of inference roles and say what each one tests, so you prepare for the right loop.
 - Answer 40+ common questions with a number in the first 30 seconds.
@@ -12,7 +42,9 @@
 
 ---
 
-## Part 1: target roles and what each one interviews for
+## Section 1: target roles and what each one interviews for
+
+**Picture it.** Six doors into the same building. Behind each door, a different panel asks different questions. Pick the doors where your experience already opens the lock.
 
 ![Six doors into inference work](../assets/boards/inference/inf-interview-prep-roles.png)
 
@@ -28,17 +60,19 @@
 Almost every loop also contains:
 
 - **Coding:** usually Python. Common shapes: an async client that measures TTFT/ITL under concurrency, a token-bucket rate limiter, an LRU cache, a tiny scheduler simulation, parsing and aggregating benchmark logs.
-- **One system design:** see Part 3.
-- **"Tell me about something you built and measured":** see Part 6.
+- **One system design:** see Section 3.
+- **"Tell me about something you built and measured":** see Section 6.
 - **For lab roles:** a deep dive into one project or paper, where they keep asking "why?" until you reach the hardware.
 
 > 🙋 **Question:** *"I have no ML degree. Which doors are realistic first?"*
 >
-> Platform, agent-infra, agent-platform and GPU-cloud roles value production skills (gateways, Kubernetes, reliability, cost) as much as ML depth. Your Gravitee and local0 background maps directly to them. Pure inference-engineer roles at labs need the Month 3 depth (kernels, profiling, papers) plus public proof. Apply to both, but lead with the doors where your background is an advantage.
+> Platform, agent-infra, agent-platform and GPU-cloud roles value production skills (gateways, Kubernetes, reliability, cost) as much as ML depth. Your Gravitee and local0 background maps directly to them. Pure inference-engineer roles at labs need the Part 5 depth from Lessons 15-17 (kernels, profiling, papers) plus public proof. Apply to both, but lead with the doors where your background is an advantage.
 
 ---
 
-## Part 2: the question bank
+## Section 2: the question bank
+
+**Picture it.** A flashcard deck. Read the question, say your answer out loud with a number in it, then turn the card.
 
 Each answer is the short shape of a strong answer. Say the number first, then the reason. Open the answer only after you have said yours out loud.
 
@@ -332,7 +366,11 @@ Offline gate first: run the holdout eval (quality) and the load benchmark (TTFT/
 
 ---
 
-## Part 3: three full system-design walkthroughs
+## Section 3: three full system-design walkthroughs
+
+**Picture it.** A pilot runs the same checklist before every flight, short or long. The seven steps are your checklist: you never skip one, even when the design looks easy.
+
+![Seven steps for every system-design interview](../assets/boards/inference/inf-interview-prep-seven-steps.png)
 
 Use the same seven steps every time. Interviewers grade the process as much as the answer.
 
@@ -357,7 +395,7 @@ Use the same seven steps every time. Interviewers grade the process as much as t
 - SLOs: p95 TTFT < 1 s; TPOT p95 < 50 ms (20 tokens/s is faster than people read, approx 5-6 tokens/s).
 - Model: Llama-3.1-70B-class, one region to start.
 
-**2. Estimate.**
+**2. Estimate (the numbers).**
 
 ```text
 request rate          = 10,000 / 60 s                  = ~167 requests/s
@@ -431,7 +469,7 @@ Biggest levers: real traffic is not at peak all day, so autoscaling down at nigh
 
 Say clearly: endpointing (deciding the user stopped) often costs 200-500 ms by itself with simple silence timers. Smarter endpointing (a model that predicts end of turn) is part of the latency design, even if it is outside the 300 ms.
 
-**2. Budget.**
+**2. Budget (the numbers).**
 
 | Stage | Budget | How |
 |---|---|---|
@@ -480,9 +518,11 @@ The LLM fleet is small; ASR and TTS GPUs may be larger. Put them on the same nod
 
 ### Design 3: an agent platform with heavy shared prefixes
 
+![Design 3: an agent platform](../assets/boards/inference/inf-interview-prep-agent-platform.png)
+
 **1. Clarify.** A platform hosts 5,000 customer agents. Each agent has its own system prompt and tool schemas: approx 12,000 tokens, identical for all sessions of that agent. Sessions run 10-30 turns, each adding approx 1-3k tokens. Peak 2,000 requests/s. Mixed models: an 8B model for most turns, a frontier API for hard ones. SLO: p95 TTFT < 1.5 s.
 
-**2. Estimate the problem.**
+**2. Estimate the problem (the numbers).**
 
 ```text
 uncached prefill load   = 2,000 req/s x 12,000 prefix tokens = 24M tokens/s
@@ -528,7 +568,9 @@ prefixes per replica (~40 GB KV budget) = ~25
 
 ---
 
-## Part 4: back-of-envelope cheat sheet
+## Section 4: back-of-envelope cheat sheet
+
+**Picture it.** One napkin with every formula and number you need. If you can rewrite the napkin from memory, you can answer most questions in 30 seconds.
 
 ### Formulas
 
@@ -584,7 +626,7 @@ Links: PCIe Gen4 x16 ~32 GB/s, Gen5 x16 ~64 GB/s per direction. InfiniBand NDR 4
 
 ### 🧪 Try it yourself: a 10-minute daily drill
 
-🧮 **Python** (no dependencies). Run it each morning in the last two weeks before interviews. Answer each prompt on paper, then check.
+🧮 **Python** (no dependencies). Run it each morning in the days before your interviews. Answer each prompt on paper, then check.
 
 ```python
 # drill.py - random back-of-envelope questions with answers
@@ -608,29 +650,36 @@ free = 0.9 * mem * 1e9 - 2 * p
 print(f"   {max(0, free) / (kv_tok*ctx):.0f} requests" + ("  (weights do not fit!)" if free <= 0 else ""))
 ```
 
-**What to notice:** after a week you answer in seconds, and you start to see patterns: the L4 cannot hold a 70B model at all, a 32k context on 70B costs approx 10 GiB of KV cache per request, an eighth of an H100, prefill on an L4 is approx 8 times slower than on an H100.
+**What to notice:** after 5-7 mornings you answer in seconds, and you start to see patterns: the L4 cannot hold a 70B model at all, a 32k context on 70B costs approx 10 GiB of KV cache per request, an eighth of an H100, prefill on an L4 is approx 8 times slower than on an H100.
 
 ---
 
-## Part 5: portfolio checklist
+## Section 5: portfolio checklist
 
-Every claim on your CV should point to proof: a repo, a chart, a post. Map each week's deliverable to what it proves:
+**Picture it.** A chef's portfolio is photos of real dishes, each with the date and the kitchen. Your portfolio is the project from each lesson, each with its hardware, date and chart.
 
-| Weeks | Deliverable | Proves | Public artefact | Done? |
+![Every lesson project becomes proof](../assets/boards/inference/inf-interview-prep-portfolio.png)
+
+Every claim on your CV should point to proof: a repo, a chart, a post. Map each lesson's project to what it proves:
+
+| Lessons | Project | Proves | Public artefact | Done? |
 |---|---|---|---|---|
-| 1-2 | First benchmark: vLLM OpenAI server, concurrency 1/4/16/64, TTFT/TPOT/tokens/s/cost table, reproducible script | you can measure correctly and reason with the roofline | repo + blog post with the table and 2 charts | ☐ |
-| 3-4 | vLLM vs SGLang on the same model and agent workload (shared system prompt + tools), prefix-cache hit impact | you understand engine internals and agent traffic | repo + blog: "prefix caching for agents, measured" | ☐ |
-| 5-6 | Quantization matrix: BF16 / FP8 / AWQ INT4 / GGUF; quality (perplexity + task eval with a holdout) vs speed vs memory; speculative decoding acceptance rates | you can trade quality for speed with evidence | repo + one chart per axis + a short write-up | ☐ |
-| 7-8 | local0 v2 inference router: local vLLM/SGLang + cloud escalation, eval-gated, cost dashboard, OpenTelemetry + Prometheus/Grafana | you can build the platform layer end to end | repo + architecture board + dashboard screenshot + demo video | ☐ |
-| Month 3 | Kernels lab (Triton add + softmax, a profiler trace explained), engines-compare (TRT-LLM vs vLLM), all-reduce benchmark | you can go below the engine | repo + trace screenshot with annotations | ☐ |
-| Month 3 | 2 deep blogs (agent inference economics; MCP token burn to GPU cost) + 1 talk proposal | you can explain and influence, not only build | 2 posts + CFP submission | ☐ |
+| Part 1 project ([Lesson 4](first-benchmark.md)) | First benchmark: vLLM OpenAI server, concurrency 1/4/16/64, TTFT/TPOT/tokens/s/cost table, reproducible script | you can measure correctly and reason with the roofline | repo + blog post with the table and 2 charts | ☐ |
+| Part 2 project ([Lesson 7](agent-workloads.md)) | vLLM vs SGLang on the same model and agent workload (shared system prompt + tools), prefix-cache hit impact | you understand engine internals and agent traffic | repo + blog: "prefix caching for agents, measured" | ☐ |
+| Part 3 project ([Lessons 8](quantization.md)-[9](speculative-decoding.md)) | Quantization matrix: BF16 / FP8 / AWQ INT4 / GGUF; quality (perplexity + task eval with a holdout) vs speed vs memory; speculative decoding acceptance rates | you can trade quality for speed with evidence | repo + one chart per axis + a short write-up | ☐ |
+| Part 4 capstone ([Lesson 14](capstone-router.md)) | local0 v2 inference router: local vLLM/SGLang + cloud escalation, eval-gated, cost dashboard, OpenTelemetry + Prometheus/Grafana | you can build the platform layer end to end | repo + architecture board + dashboard screenshot + demo video | ☐ |
+| [Lessons 15](gpu-programming.md)-[16](tensorrt-and-distributed.md) | Kernels lab (Triton add + softmax, a profiler trace explained), engines-compare (TRT-LLM vs vLLM), all-reduce benchmark | you can go below the engine | repo + trace screenshot with annotations | ☐ |
+| [Lesson 17](papers.md) | `papers/` notes: one file per paper, same template, with your re-derived numbers | you can read research and connect it to code | repo of notes + one board per paper | ☐ |
+| Part 5 project ([Lesson 18](economics.md)) | 2 deep blogs (agent inference economics; MCP token burn to GPU cost) + 1 talk proposal | you can explain and influence, not only build | 2 posts + CFP submission | ☐ |
 | Ongoing | One upstream contribution (docs fix, benchmark script, small bug fix in vLLM, SGLang or a tool you used) | you work in the open-source ecosystem labs use | merged PR link | ☐ |
 
 Quality bar for every repo: a README with hardware, versions, date and cost; one command to reproduce; raw results in CSV/JSON; charts generated by a script; one paragraph of conclusions with numbers. "Every claim needs a chart."
 
 ---
 
-## Part 6: how to talk about your background
+## Section 6: how to talk about your background
+
+**Picture it.** A new restaurant hires a chef who ran front-of-house for years. That chef already knows queues, rush hours and angry guests. Tell the interviewers that story.
 
 Your background is not "no ML experience". It is **production traffic management plus evaluation**, which is exactly the half of inference that model people often lack. Tell three stories, each with a number.
 
@@ -652,7 +701,9 @@ Rules for all three:
 
 ---
 
-## Part 7: negotiation note
+## Section 7: negotiation note
+
+**Picture it.** At a market, the first price said out loud pulls the whole deal toward it. Say a high, well-researched first number, and ask the visa question before you fall in love with the job.
 
 Inference and GPU-platform skills are scarce, and offers for them sit in the top bands. Prepare for the money conversation as carefully as for the system design.
 
@@ -662,6 +713,40 @@ Inference and GPU-platform skills are scarce, and offers for them sit in the top
 - **Ask about visa sponsorship explicitly, early,** in the first recruiter call, not after the offer. Ask: "Do you sponsor work visas for this role and location? Which visa type? Who pays legal and government fees, and for dependants? Do you support permanent residency later, and when?" A clear yes, in writing, is part of the offer's value.
 - **Use parallel processes.** Interview with several companies at the same time so offers arrive close together. A competing offer is the strongest negotiation tool.
 - **Get it in writing and take time.** A real offer survives 3-7 days of consideration. Pressure to sign the same day is information.
+
+---
+
+## How the story ends
+
+The loops come in. In the recruiter calls you ask the visa question first, and two companies say yes in writing. In the coding rounds you write an async client that measures TTFT and ITL under concurrency, the same one you used in [Lesson 4](first-benchmark.md).
+
+In the system design at the voice-AI company you split the 300 ms budget by stage before you name a model: approx 50 ms ASR, 110 ms LLM TTFT, 40 ms first phrase, 60 ms TTS, 40 ms network. In the GPU-cloud design you serve the 70B model on 36 replicas of 2× H100 in FP8, because the TPOT SLO (not memory) limits each replica to approx 96 sequences, and you end with approx $131k per month.
+
+In the model-lab deep dive the interviewer keeps asking "why?". You go from the router, to the scheduler, to the KV cache layout, to coalesced reads, to the 3.35 TB/s of HBM. At every step you say a number and point to a chart in your repo.
+
+With the hiring manager you tell three stories with numbers: the gateway policy at Gravitee, local0's share of traffic served locally and its cost per 1,000 questions, and the regression rinne caught. Two offers arrive in the same few days. You negotiate the level first, then the band, with your portfolio as the argument. You are an inference engineer now, and you have the proof.
+
+---
+
+## 🛠️ Build it
+
+Create `interview/` in your notes repo:
+
+```text
+interview/
+  question-bank.md         # the 44 questions with YOUR answers, timed (target < 90 s each)
+  designs/
+    70b-chat.md            # your own version of design 1, with your arithmetic
+    voice-agent.md
+    agent-platform.md
+    boards/                # your own whiteboard photos for each
+  cheat-sheet.md           # one page, from memory, rewritten after each drill until it is stable
+  stories.md               # gateway / local0 / rinne stories with real numbers
+  drill-log.csv            # date, question, your answer, correct?, seconds
+  applications.csv         # company, role type, stage, sponsorship answer, band, notes
+```
+
+Track two numbers as you practise (log them after every few sessions): questions answered correctly within 90 seconds (target: 40/44), and mock system designs completed end to end in 45 minutes (target: all three, twice).
 
 ---
 
@@ -679,7 +764,7 @@ Inference and GPU-platform skills are scarce, and offers for them sit in the top
    50 × (2 + 10) = 600 requests in the system at any moment, of which approx 500 are decoding (live sequences holding KV cache).
    </details>
 
-3. What are the seven steps of the system-design method on this page?
+3. What are the seven steps of the system-design method in this lesson?
    <details><summary>Answer</summary>
 
    Clarify, estimate, choose (model, precision, engine, GPU, parallelism), draw, walk the SLO path, operate (autoscaling, failures, rollouts, observability), cost.
@@ -713,35 +798,13 @@ Inference and GPU-platform skills are scarce, and offers for them sit in the top
 
 ## 🎯 Interview angle
 
-This whole page is the interview angle. The meta-points:
+This whole lesson is the interview angle. The meta-points:
 
 - **Number first, then reason.** Every answer in the bank starts with a number or a formula. Practise until that is automatic.
 - **Name the bottleneck.** Memory bandwidth, compute, launch overhead, interconnect, queueing, or cache misses. Then the fix that matches it.
 - **Trade-offs, not answers.** "TP=2 meets the SLO with half the GPUs of TP=4; TP=4 would buy lower TPOT we do not need."
 - **Close the loop with measurement.** "I would verify with a profiler trace / a load test at concurrency 64 / the hit-rate metric."
 - **Show the platform half.** Gateways, budgets, observability, rollouts and cost are where your background makes you stronger than many candidates.
-
----
-
-## 📏 Deliverable / write the number down
-
-Create `interview/` in your notes repo:
-
-```text
-interview/
-  question-bank.md         # the 44 questions with YOUR answers, timed (target < 90 s each)
-  designs/
-    70b-chat.md            # your own version of design 1, with your arithmetic
-    voice-agent.md
-    agent-platform.md
-    boards/                # your own whiteboard photos for each
-  cheat-sheet.md           # one page, from memory, rewritten each week until it is stable
-  stories.md               # gateway / local0 / rinne stories with real numbers
-  drill-log.csv            # date, question, your answer, correct?, seconds
-  applications.csv         # company, role type, stage, sponsorship answer, band, notes
-```
-
-Track two numbers each week: questions answered correctly within 90 seconds (target: 40/44), and mock system designs completed end to end in 45 minutes (target: all three, twice).
 
 ---
 

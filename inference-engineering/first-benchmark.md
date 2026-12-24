@@ -1,8 +1,49 @@
-# Lab: Your First Benchmark
+# Lesson 4: Lab: Your First Benchmark
 
-> **Back to:** [Latency & Cost Metrics](metrics.md) defined TTFT, TPOT, throughput, goodput and $ per 1M tokens. [KV Cache Math](kv-cache.md) showed what limits the batch. [GPU Basics & the Roofline](gpu-basics.md) predicted the decode ceiling. This lab measures all of it on a real GPU and produces the Week 1-2 deliverable.
+**Part 1: How inference works** · about 4-6 hours in total (2-3 h of rented GPU time, ~$1-3) · [previous lesson](gpu-basics.md) · [next lesson](vllm.md)
 
-**Week 2** · about 4-6 hours in total (2-3 h of rented GPU time, ~$1-3) · after this page you can:
+> **Before this lesson:** [Latency & Cost Metrics](metrics.md) defined TTFT, TPOT, throughput, goodput and $ per 1M tokens. [KV Cache Math](kv-cache.md) showed what limits the batch. [GPU Basics & the Roofline](gpu-basics.md) predicted the decode ceiling. This lab measures all of it on a real GPU and produces the Part 1 project.
+
+---
+
+## The story
+
+At the end of [Lesson 3](gpu-basics.md), you picked a GPU for Kettle's first real benchmark. Now the CTO asks two questions in the planning meeting:
+
+1. *"How many users can one GPU serve?"*
+2. *"What does one million tokens cost us?"*
+
+Nobody has a number. People guess: "about a hundred users?", "cheaper than the API, surely?". Each guess is different, and nobody can check any of them.
+
+You say: "Give me an afternoon and one rented GPU." You serve a small Qwen model with vLLM. You send it load at four levels of concurrency (requests in flight at the same time) and with three prompt shapes. You find the **knee**: the point where more users stop giving more throughput and start only waiting. At the end, you have a reproducible repo and a table the CTO can trust, because anyone can re-run it. This lab is the **Part 1 project**.
+
+![Two questions from the CTO, one reproducible answer](../assets/boards/inference/inf-first-benchmark-story.png)
+
+---
+
+## Words you will meet
+
+| Term | In simple words | Picture it as |
+|---|---|---|
+| **vLLM** | A popular open-source serving engine: software that loads a model on a GPU and answers HTTP requests | The kitchen staff and their system |
+| **OpenAI-compatible API** | The server speaks the same HTTP API as OpenAI, so the same clients work | Every kitchen takes orders on the same form |
+| **SSH tunnel** (`-L`) | A secure link that makes a port on the remote machine look local | A private door from your desk to the rented kitchen |
+| **Streaming (SSE)** | The server sends the answer in small chunks as it writes them | Spoonfuls sent out one by one |
+| **`vllm bench serve`** | vLLM's load generator: it sends many requests and times them | A team of test guests with stopwatches |
+| **Workload shape** | The prompt length and output length of the test requests | Short orders, long orders, or long meals |
+| **Concurrency** | How many requests are in flight at the same time | How many guests sit at the table at once |
+| **Closed loop / open loop** | Fixed number of users who wait for answers / requests that arrive at a fixed rate, no matter what | A fixed group of regulars / a stream of walk-ins |
+| **Sweep** | The same test at several load levels, one after the other | Timing the kitchen at 1, 4, 16 and 64 guests |
+| **Knee** | The point where throughput stops growing and latency shoots up | The moment the kitchen is full |
+| **Operating point** | The highest load that still meets the SLO | The busiest evening you can still serve well |
+| **Warm-up** | A few unmeasured requests before the test | The chef's first practice plate |
+| **`--ignore-eos`** | Forces every answer to the full length, even if the model wants to stop | Every guest eats every course |
+| **CUDA graphs** | GPU work that the engine records once and replays fast | A recipe the cooks know by heart |
+| **GGUF / llama.cpp** | A model file format and an engine for laptops and small machines | A home kitchen |
+
+---
+
+## What you will be able to do
 
 * Rent a cloud GPU, install vLLM, and serve a small Qwen model with an OpenAI-compatible API.
 * Call it with `curl` and Python, with and without streaming.
@@ -12,11 +53,11 @@
 
 ---
 
-## Why this lab exists
+## Why this lab matters
 
 "Build proof, not tutorials." Hiring managers for inference roles see many CVs that say "familiar with vLLM". Very few candidates can show a repo with a reproducible script, a results table and a chart that says "on an L4, Qwen2.5-1.5B serves 64 concurrent chat users at a p99 TTFT of X ms and costs $Y per 1M output tokens". This lab gives you that repo.
 
-**The kitchen version:** so far you have read about the kitchen. Now you rent a kitchen for an afternoon, send it orders at different rush levels, time every plate, and write the numbers on the wall.
+**Picture it: the kitchen.** So far you have read about the kitchen. Now you rent a kitchen for an afternoon, send it orders at different rush levels, time every plate, and write the numbers on the wall.
 
 ---
 
@@ -40,19 +81,21 @@
 
 ## Step 1: pick and rent a GPU
 
-The model for this lab is small (1.5B parameters, ~3.1 GB in BF16), so you do not need an H100. Pick by price and by bandwidth (decode speed follows bandwidth, see [GPU Basics](gpu-basics.md)).
+**Picture it.** You rent a kitchen for an afternoon. It must be big enough for the recipe book and many notebooks, and the corridor to its pantry must be fast. You choose it the way [Lesson 3](gpu-basics.md) taught you.
+
+**How it works.** The model for this lab is small (1.5B parameters, ~3.1 GB in BF16), so you do not need an H100. Pick by price and by bandwidth (decode speed follows bandwidth, see [GPU Basics](gpu-basics.md)).
 
 | GPU | VRAM | Bandwidth | Approx $/h (late 2026, check current) | Decode ceiling, Qwen2.5-1.5B BF16, 1 user | Verdict for this lab |
 |---|---|---|---|---|---|
 | **RTX 4090** | 24 GB | ~1,008 GB/s | ~$0.30-0.70 (RunPod, Vast.ai) | ~327 tokens/s | best value; fast decode |
 | **L4** | 24 GB | ~300 GB/s | ~$0.40-0.80 (RunPod, Modal, GCP) | ~97 tokens/s | fine; slower decode makes the knee easy to see |
 | **A100 80GB** | 80 GB | ~2,039 GB/s | ~$1.20-2.00 | ~662 tokens/s | good if you also want 7-8B models |
-| **H100** | 80 GB | ~3,350 GB/s | ~$2.00-3.00 | ~1,088 tokens/s | overkill for 1.5B; use it in later weeks |
+| **H100** | 80 GB | ~3,350 GB/s | ~$2.00-3.00 | ~1,088 tokens/s | overkill for 1.5B; use it in later lessons |
 | **T4** (Colab free) | 16 GB | ~320 GB/s | free (limited hours) | ~104 tokens/s | possible, see the note below |
 
 > 🙋 **Question:** *"Can I do this on free Google Colab with a T4?"*
 >
-> Partly. vLLM's install docs list compute capability 7.5 (T4) as supported, but the T4 has no BF16, so start the server with `--dtype half`. Some newer kernels and models need compute capability 8.0+, and Colab sessions stop after a few hours. Colab is fine for steps 3-4. For the full sweep, rent an L4 or RTX 4090 for an hour: it costs less than $1, and the numbers are repeatable.
+> Partly. vLLM's install docs list compute capability 7.5 (T4) as supported (compute capability is NVIDIA's version number for a GPU's features), but the T4 has no BF16, so start the server with `--dtype half`. Some newer kernels and models need compute capability 8.0+, and Colab sessions stop after a few hours. Colab is fine for steps 3-4. For the full sweep, rent an L4 or RTX 4090 for an hour: it costs less than $1, and the numbers are repeatable.
 
 How to rent (all similar):
 
@@ -75,6 +118,8 @@ df -h /                                             # need ~20+ GB free for the 
 
 ## Step 2: install vLLM
 
+**Picture it.** You hire the kitchen staff. vLLM brings its own tools (its own PyTorch and CUDA runtime), so you give it a clean room: a fresh Python virtual environment (venv).
+
 ```bash
 python3 -m venv ~/venv && source ~/venv/bin/activate
 pip install --upgrade pip
@@ -88,6 +133,8 @@ Expected: a vLLM version string, and `True` plus your GPU name. The install down
 ---
 
 ## Step 3: serve the model and call it
+
+**Picture it.** The kitchen opens. First you check the menu (`/v1/models`). Then you send one order and wait for the whole plate. Then you send one order and watch the spoonfuls arrive one by one (streaming).
 
 ### Start the server
 
@@ -194,13 +241,15 @@ python stream_metrics.py --base-url http://localhost:8000/v1 --model Qwen/Qwen2.
   --concurrency 16 --requests 64 --max-tokens 256 --ignore-eos
 ```
 
-**What to notice:** going from 1 to 16 requests in flight, system output throughput should grow by roughly an order of magnitude, while TPOT grows only a little. Compare with the Ollama run on your Mac in the metrics page, where concurrency only created a queue. This is continuous batching.
+**What to notice:** going from 1 to 16 requests in flight, system output throughput should grow by roughly an order of magnitude, while TPOT grows only a little. Compare with the Ollama run on your Mac in [Lesson 1](metrics.md), where concurrency only created a queue. This is continuous batching (vLLM adds new requests to the running batch at every step, [Lesson 5](vllm.md)).
 
 ---
 
 ## Step 4: one benchmark by hand
 
-`vllm bench serve` is vLLM's load generator. It sends many requests to a running server and reports latency percentiles and throughput. It ships with vLLM, so you already have it.
+**Picture it.** You send in a team of 16 test guests. Each one orders, eats, and orders again, 128 orders in total. Every guest has a stopwatch. At the end, they hand you the times of every spoonful.
+
+**How it works.** `vllm bench serve` is vLLM's load generator. It sends many requests to a running server and reports latency percentiles and throughput. It ships with vLLM, so you already have it.
 
 ```bash
 vllm bench serve \
@@ -258,18 +307,24 @@ How to read it, with what you learned:
 
 * `Total generated tokens` should be exactly `128 × 256 = 32,768`. If it is lower, `--ignore-eos` was missing or failed. `Total input tokens` is close to `128 × 512 = 65,536`; it can differ a little, because the random token ids are turned into text and tokenized again.
 * `Request goodput` ≤ `Request throughput`. If they are equal, every request met the SLO; try a higher concurrency.
-* TPOT is "excl. 1st token": exactly the formula `(E2E − TTFT) ÷ (output_tokens − 1)` from the metrics page. In vLLM's source, TPOT is computed per request this way, then the percentiles are taken over requests.
+* TPOT is "excl. 1st token": exactly the formula `(E2E − TTFT) ÷ (output_tokens − 1)` from [Lesson 1](metrics.md). In vLLM's source, TPOT is computed per request this way, then the percentiles are taken over requests.
 * Output token throughput is the **system** number. Per-user speed is `1000 ÷ median TPOT`.
 
 > 🙋 **Question:** *"Why `--max-concurrency` and not `--request-rate`?"*
 >
-> They model two kinds of traffic. `--max-concurrency N` is a **closed loop**: N users, each sends the next request only when the previous one returns. It is easy to compare and never overloads the server without limit. `--request-rate R` is an **open loop**: requests arrive at R per second (Poisson by default) whatever the server does, like real users on Black Friday. If R is higher than capacity, the queue grows without limit and TTFT explodes. Start with concurrency sweeps (this lab), then add request-rate sweeps when you study queueing in [The Inference Gateway](gateway.md). The syllabus asks for "concurrency 1/4/16/64", which is a closed-loop sweep.
+> They model two kinds of traffic (see the picture below). `--max-concurrency N` is a **closed loop**: N users, each sends the next request only when the previous one returns. It is easy to compare and never overloads the server without limit. `--request-rate R` is an **open loop**: requests arrive at R per second (Poisson by default: random arrivals at that average rate) whatever the server does, like real users on Black Friday. If R is higher than capacity, the queue grows without limit and TTFT explodes. Start with concurrency sweeps (this lab), then add request-rate sweeps when you study queueing in [The Inference Gateway](gateway.md). The Part 1 project asks for "concurrency 1/4/16/64", which is a closed-loop sweep.
+
+![Closed loop vs open loop](../assets/boards/inference/inf-first-benchmark-loops.png)
 
 ---
 
 ## Step 5: the reproducible sweep
 
-The deliverable needs a sweep: three workload shapes × four concurrency levels = 12 runs, saved as files, with the environment recorded.
+**Picture it.** One test evening tells you little. So you time the kitchen on twelve evenings: three kinds of orders, each at four crowd sizes. You write every time into a file, with the date, the kitchen and the price.
+
+![The sweep: 3 shapes × 4 concurrency levels = 12 runs](../assets/boards/inference/inf-first-benchmark-sweep-grid.png)
+
+**How it works.** The Part 1 project needs a sweep: three workload shapes × four concurrency levels = 12 runs, saved as files, with the environment recorded.
 
 | Shape | Input tokens | Output tokens | Real-life example |
 |---|---|---|---|
@@ -425,7 +480,7 @@ Expected: 12 JSON files in `results/<run-id>/raw/`, a `summary.csv` with 12 rows
 shape,input_len,output_len,concurrency,completed,failed,req_per_s,goodput_req_per_s,out_tok_per_s,total_tok_per_s,ttft_p50_ms,ttft_p99_ms,tpot_p50_ms,tpot_p99_ms,itl_p99_ms,e2e_p50_s,per_user_tok_per_s,usd_per_1M_out
 ```
 
-**What to notice** (expected shapes, from the arithmetic on earlier pages):
+**What to notice** (expected shapes, from the arithmetic in Lessons 1-3):
 
 * `per_user_tok_per_s` at concurrency 1 should be below the decode ceiling from Step 1 (~97 tokens/s on an L4, ~327 on an RTX 4090), at roughly 50-85% of it.
 * `rag` TTFT is the highest of the three shapes at every concurrency: 4,096 tokens of prefill. A rough estimate on an L4 is `2 × 1.54e9 × 4,096 ÷ (~50% × 121e12) ≈ 0.2 s` at concurrency 1.
@@ -435,6 +490,8 @@ shape,input_len,output_len,concurrency,completed,failed,req_per_s,goodput_req_pe
 ---
 
 ## Step 6: read the curves
+
+**Picture it.** At first, each extra guest at the table is almost free: the chef carries more plates per walk. Then the table is full. New guests only stand at the door and wait. The point where that starts is the **knee**.
 
 ![Reading the curves: find the knee](../assets/boards/inference/inf-first-benchmark-knee.png)
 
@@ -453,7 +510,7 @@ How to turn the curves into decisions:
 
 > 🙋 **Question:** *"My TPOT increased at high concurrency, but TTFT increased much more. Why the difference?"*
 >
-> TPOT grows because each decode step serves more requests (more KV cache to read, closer to the compute roof): a slow, smooth increase. TTFT grows because of **waiting**: a new request must wait until the scheduler has room for its prefill, and at high concurrency, many prefills compete. Waiting grows non-linearly near capacity (the `ρ ÷ (1 − ρ)` table in [Latency & Cost Metrics](metrics.md#queueing-delay-the-hidden-part-of-ttft)). vLLM's scheduler settings (`--max-num-seqs`, `--max-num-batched-tokens`, chunked prefill) change this balance; that is Week 3.
+> TPOT grows because each decode step serves more requests (more KV cache to read, closer to the compute roof): a slow, smooth increase. TTFT grows because of **waiting**: a new request must wait until the scheduler has room for its prefill, and at high concurrency, many prefills compete. Waiting grows non-linearly near capacity (the `ρ ÷ (1 − ρ)` table in [Latency & Cost Metrics](metrics.md#queueing-delay-the-hidden-part-of-ttft)). vLLM's scheduler settings (`--max-num-seqs`, `--max-num-batched-tokens`, chunked prefill) change this balance; that is [Lesson 5](vllm.md).
 
 ### 🧪 Try it yourself: move the knee with one flag
 
@@ -474,7 +531,7 @@ SHAPES="rag:4096:256" RUN_ID=rag-small-kv GPU_PRICE=0.60 ./sweep.sh
 
 ## Step 7 (Mac fallback): the same lab with llama.cpp or Ollama
 
-No GPU budget this week? Run the method on your Mac. The numbers are smaller, but the curves, the scripts and the lessons are the same.
+No GPU budget right now? Run the method on your Mac. The numbers are smaller, but the curves, the scripts and the lessons are the same.
 
 ### 🧪 Try it yourself (Mac fallback A): llama.cpp `llama-server` + `llama-bench`
 
@@ -555,6 +612,10 @@ With the default (one request at a time on this setup), concurrency 2 already mu
 
 ## Benchmarking pitfalls
 
+**Picture it.** A stopwatch can lie. If the test guests are slow to order, if the door is far from the table, or if the kitchen already prepared the same dish an hour ago, the times look wrong. You must know every way your own numbers can lie.
+
+![Six ways a benchmark lies to you](../assets/boards/inference/inf-first-benchmark-pitfalls.png)
+
 Most wrong benchmark results come from the same list. Check each one before you publish a number.
 
 | Pitfall | What goes wrong | Fix |
@@ -573,7 +634,28 @@ Most wrong benchmark results come from the same list. Check each one before you 
 
 ---
 
-## The deliverable: repo, table and blog post
+## How the story ends
+
+You come back to the CTO with a table, not a guess. Every row has a GPU, a price, a model, a shape and a concurrency, and every number comes from files that anyone can re-run with five commands.
+
+This is how the table answers the two questions. The numbers below are an **example** of the shape you will see (they are the same example as Check yourself question 3), not a measurement. They fit an RTX 4090 at $0.60/h. An L4 cannot write 300 tokens/s for one user, because its decode ceiling is ~97 tokens/s (Step 1). Put your own numbers in their place.
+
+| Concurrency (chat shape) | System output tokens/s | TTFT p99 | $ per 1M output tokens at $0.60/h |
+|---|---|---|---|
+| 1 | 300 | 60 ms | $0.556 |
+| 4 | 1,100 | 70 ms | $0.152 |
+| 16 | 3,000 | 150 ms | $0.056 |
+| 64 | 3,400 | 1,900 ms | $0.049 |
+
+* **"How many users can one GPU serve?"** The knee is between 16 and 64: throughput grows only ~13%, while TTFT p99 grows ~13×. With the SLO "TTFT p99 ≤ 500 ms", the operating point is about 16 users in flight. The capacity per replica is the request goodput at that row: at most 3,000 ÷ 256 ≈ 11.7 req/s for `chat`. If peak traffic is 30 req/s and every request meets the SLO, you need 3 replicas plus headroom.
+* **"What does one million tokens cost us?"** Quote the cost at the operating point: `$0.60 ÷ (3,000 × 3,600) × 1,000,000 ≈ $0.056` per 1M output tokens. The 64-user row is a little cheaper, but its users wait ~2 s for the first word, so it does not count.
+* **What the CTO can trust:** you predicted the decode ceiling and the KV pool **before** you measured, the client ran on the GPU machine, every run had a warm-up and `--ignore-eos`, and `env.txt` records the GPU, driver, vLLM version, flags, date and price.
+
+Part 1 is done. You can measure, you can do the memory arithmetic, and you can predict speed from the hardware. In [Lesson 5](vllm.md), Part 2 starts: you open the serving engine and change its scheduler to move the knee.
+
+---
+
+## 🛠️ Build it: repo, table and blog post
 
 ### Repo layout
 
@@ -632,10 +714,21 @@ Below the table, add three sentences: the operating point for each shape, the $ 
 6. **Results.** The four-panel chart and the table.
 7. **Reading the curves.** Where the knee is for each shape and why (compute, KV cache or scheduler). Measured vs predicted.
 8. **Cost.** $ per 1M output tokens vs concurrency; the price at the SLO; comparison with an API price, with the quality caveat.
-9. **What I would change.** Next experiments: prefix caching on/off, FP8 KV cache, a 7B model, SGLang (Week 3-4).
+9. **What I would change.** Next experiments: prefix caching on/off, FP8 KV cache, a 7B model, SGLang ([Lesson 6](sglang-and-local.md)).
 10. **Reproduce it.** Five commands from the README.
 
-Every claim in the post has a chart or a table row behind it. That is the daily rule of this section.
+Every claim in the post has a chart or a table row behind it. That is the rule of this tutorial.
+
+### Done when you have
+
+The Part 1 project is complete when you have:
+
+1. The `inference-bench` repo with the layout above, pushed to GitHub.
+2. One full sweep on a rented GPU: `env.txt`, 12 JSON files, `summary.csv`, `charts.png`, `gpu.csv`.
+3. One Mac sweep (llama.cpp or Ollama) as a comparison CSV.
+4. The results table in the README, with the operating point and $ per 1M output tokens for each shape.
+5. The blog post, following the outline, with every claim backed by the table or a chart.
+6. One extra chart: `usd_per_1M_out` (y-axis, log scale) vs concurrency (x-axis) for the three shapes. It is the chart that people share.
 
 ---
 
@@ -715,19 +808,6 @@ A strong signal: you talk about **what you would distrust in your own result** a
 
 ---
 
-## 📏 Deliverable / write the number down
-
-The Week 1-2 deliverable is complete when you have:
-
-1. The `inference-bench` repo with the layout above, pushed to GitHub.
-2. One full sweep on a rented GPU: `env.txt`, 12 JSON files, `summary.csv`, `charts.png`, `gpu.csv`.
-3. One Mac sweep (llama.cpp or Ollama) as a comparison CSV.
-4. The results table in the README, with the operating point and $ per 1M output tokens for each shape.
-5. The blog post, following the outline, with every claim backed by the table or a chart.
-6. One extra chart: `usd_per_1M_out` (y-axis, log scale) vs concurrency (x-axis) for the three shapes. It is the chart that people share.
-
----
-
 ## 📚 Go deeper
 
 * **vLLM `bench serve` CLI reference:** every flag used here, with defaults. [docs.vllm.ai/en/latest/cli/bench/serve.html](https://docs.vllm.ai/en/latest/cli/bench/serve.html)
@@ -736,4 +816,4 @@ The Week 1-2 deliverable is complete when you have:
 * **llama.cpp `tools/server/README.md`** and **`llama-bench`**: flags for `llama-server` (`-np`, `-c`, `-hf`) and the benchmark tool. [github.com/ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
 * **NVIDIA GenAI-Perf docs** and the NVIDIA blog post "LLM Inference Benchmarking: Fundamental Concepts": another load generator with the same metric names, useful for a second opinion.
 * **SemiAnalysis InferenceMAX** (2025 onward): an open, continuously updated benchmark across GPUs and engines; good to compare your methodology with.
-* Next: [vLLM Deep Dive](vllm.md), where you change the scheduler flags and watch the knee move.
+* Next lesson: [Lesson 5: vLLM Deep Dive](vllm.md), where you change the scheduler flags and watch the knee move.
